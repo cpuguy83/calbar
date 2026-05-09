@@ -1,4 +1,4 @@
-//go:build nogtk || !cgo
+//go:build !darwin && (!linux || nogtk || !cgo)
 
 package main
 
