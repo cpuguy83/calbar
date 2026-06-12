@@ -744,6 +744,7 @@ func (p *Popup) buildUI() {
 
 	p.syncErrorIcon = gtk.NewLabel("⚠")
 	p.syncErrorIcon.AddCssClass("sync-error-indicator")
+	p.syncErrorIcon.SetCursorFromName("pointer")
 	p.syncErrorIcon.SetVisible(false)
 	syncErrorClick := gtk.NewGestureClick()
 	syncErrorClick.ConnectReleased(p.getSyncErrorClickCb())
@@ -753,6 +754,7 @@ func (p *Popup) buildUI() {
 	// Right side: hidden count (clickable)
 	p.hiddenCount = gtk.NewLabel("")
 	p.hiddenCount.AddCssClass("hidden-count")
+	p.hiddenCount.SetCursorFromName("pointer")
 	p.hiddenCount.SetVisible(false)
 	hiddenClick := gtk.NewGestureClick()
 	hiddenClick.ConnectReleased(p.getHiddenIndicatorClickCb())
@@ -1273,22 +1275,12 @@ func (p *Popup) applyCSS() {
 			background: alpha(@success_color, 0.2);
 		}
 
-		/* Make event rows look clickable */
-		.event-card {
-			cursor: pointer;
-		}
-
-		.all-day-row {
-			cursor: pointer;
-		}
-
 		.all-day-row:hover {
 			background: alpha(@accent_color, 0.08);
 		}
 
 		/* Hidden count in status bar */
 		.hidden-count {
-			cursor: pointer;
 			color: alpha(@view_fg_color, 0.6);
 			padding: 2px 6px;
 			border-radius: 4px;
@@ -1300,7 +1292,6 @@ func (p *Popup) applyCSS() {
 		}
 
 		.sync-error-indicator {
-			cursor: pointer;
 			color: @warning_color;
 			font-weight: 700;
 			padding: 2px 6px;
@@ -1353,7 +1344,6 @@ func (p *Popup) applyCSS() {
 		.hidden-event-row {
 			padding: 12px 16px;
 			border-bottom: 1px solid alpha(@borders, 0.2);
-			cursor: pointer;
 		}
 
 		.hidden-event-row:hover {
@@ -1847,6 +1837,7 @@ func (p *Popup) getDayLabel(t time.Time, now time.Time) string {
 func (p *Popup) createTimedEventRow(event calendar.Event, now time.Time) *gtk.Box {
 	row := gtk.NewBox(gtk.OrientationHorizontalValue, 0)
 	row.AddCssClass("event-card")
+	row.SetCursorFromName("pointer")
 	if event.IsOngoing(now) {
 		row.AddCssClass("ongoing")
 	} else if startsIn := event.Start.Sub(now); startsIn <= 15*time.Minute && startsIn > 0 {
@@ -1932,6 +1923,7 @@ func (p *Popup) createTimedEventRow(event calendar.Event, now time.Time) *gtk.Bo
 func (p *Popup) createAllDayEventRow(event calendar.Event, now time.Time) *gtk.Box {
 	row := gtk.NewBox(gtk.OrientationVerticalValue, 0)
 	row.AddCssClass("all-day-row")
+	row.SetCursorFromName("pointer")
 
 	// Store event for lookup
 	eventCopy := event
@@ -2604,6 +2596,7 @@ func createSyncErrorRow(message string) *gtk.Box {
 func (p *Popup) createHiddenEventRow(event calendar.Event) *gtk.Box {
 	row := gtk.NewBox(gtk.OrientationHorizontalValue, 8)
 	row.AddCssClass("hidden-event-row")
+	row.SetCursorFromName("pointer")
 
 	// Store event for lookup on row
 	eventCopy := event
