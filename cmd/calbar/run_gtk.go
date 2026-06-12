@@ -5,10 +5,7 @@ package main
 import (
 	"fmt"
 	"log/slog"
-	"os"
-	"os/signal"
 	"sync"
-	"syscall"
 
 	"github.com/cpuguy83/calbar/internal/ui"
 
@@ -28,7 +25,7 @@ var callbacks gtkCallbacks
 // Run starts the application with the appropriate main loop.
 func (a *App) Run() error {
 	// Check if we're using GTK backend
-	backend := a.cfg.UI.Backend
+	backend := a.config().UI.Backend
 	useGTK := backend == "gtk" || (backend == "auto" || backend == "") && ui.GTKAvailable()
 
 	if useGTK {
@@ -59,14 +56,8 @@ func (a *App) runWithGTK() error {
 	}
 	gtkApp.ConnectActivate(&activateCb)
 
-	// Handle signals to quit GTK gracefully
-	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		<-sigCh
-		slog.Info("received signal, shutting down")
-		a.Quit()
-	}()
+	// Handle signals: SIGINT/SIGTERM quit GTK gracefully, SIGHUP reloads config.
+	go a.watchSignals()
 
 	// Run GTK main loop (blocks until app.Quit() is called)
 	if code := gtkApp.Run(0, nil); code != 0 {
@@ -85,14 +76,7 @@ func (a *App) runWithoutGTK() error {
 	}
 	a.quitFn = nil
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case <-sigCh:
-		slog.Info("received signal, shutting down")
-		a.Quit()
-	case <-a.quitCh:
-	}
+	a.watchSignals()
 
 	a.cleanup()
 	return nil
@@ -112,7 +96,7 @@ func (a *App) getUpdateUICb() *glib.SourceFunc {
 // scheduleUIUpdate schedules a UI update on the appropriate thread.
 func (a *App) scheduleUIUpdate() {
 	// Check if we're using GTK backend
-	backend := a.cfg.UI.Backend
+	backend := a.config().UI.Backend
 	useGTK := backend == "gtk" || (backend == "auto" || backend == "") && ui.GTKAvailable()
 
 	if useGTK {

@@ -8,6 +8,7 @@
 let
   cfg = config.services.calbar;
   yamlFormat = pkgs.formats.yaml { };
+  calbarPkg = if cfg.gtk.disable then pkgs.calbar-lite else cfg.package;
 in
 {
   options.services.calbar = {
@@ -87,7 +88,9 @@ in
 
     xdg.configFile."calbar/config.yaml" = lib.mkIf (cfg.settings != { }) {
       source = yamlFormat.generate "calbar-config.yaml" cfg.settings;
-      onChange = "systemctl --user restart calbar.service || true";
+      # Reload in place so the tray icon / GTK session is preserved. Falls back
+      # silently if the service is not running.
+      onChange = "systemctl --user reload calbar.service || true";
     };
 
     xdg.configFile."calbar/style.css" = lib.mkIf (cfg.css != null) {
@@ -119,7 +122,8 @@ in
         After = [ "graphical-session.target" ];
       };
       Service = {
-        ExecStart = "${if cfg.gtk.disable then pkgs.calbar-lite else cfg.package}/bin/calbar";
+        ExecStart = "${calbarPkg}/bin/calbar";
+        ExecReload = "${calbarPkg}/bin/calbar reload";
         Restart = "on-failure";
         RestartSec = 5;
       };

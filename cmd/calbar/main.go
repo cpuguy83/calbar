@@ -8,10 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	gosync "sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cpuguy83/calbar/internal/calendar"
@@ -221,12 +224,13 @@ func runDaemon(configPath string) error {
 
 	// Create app
 	app := &App{
-		cfg:             cfg,
 		configPath:      resolvedConfigPath,
 		quitCh:          make(chan struct{}),
+		reloadCh:        make(chan struct{}, 1),
 		notifiedEvents:  make(map[string]time.Time),
 		notificationIDs: make(map[uint32]string),
 	}
+	app.cfg.Store(cfg)
 
 	return app.Run()
 }
@@ -242,21 +246,26 @@ func setupLogging(verbose bool) {
 
 // App is the main calbar application.
 type App struct {
-	cfg        *config.Config
+	cfg        atomic.Pointer[config.Config]
 	configPath string
 	tray       *tray.Tray
 	ui         ui.UI
 	notifier   *notify.Notifier
-	syncer     *sync.Syncer
+	syncer     atomic.Pointer[sync.Syncer]
 	control    *controlServer
 
 	mu            gosync.RWMutex
 	events        []calendar.Event
 	hiddenEntries []hiddenEntry // UIDs hidden by user, sorted by hide time (oldest first)
-	lastSync      time.Time
-	lastSyncErr   error
-	syncErrors    []string
-	syncing       bool
+	// pendingHiddenReconcile is a snapshot of hiddenEntries captured at reload
+	// time. When non-nil, the next completed sync reconciles hidden state against
+	// the new config (dropping entries whose events the new config no longer
+	// produces) and clears it. nil means no reload-scoped reconcile is pending.
+	pendingHiddenReconcile []hiddenEntry
+	lastSync               time.Time
+	lastSyncErr            error
+	syncErrors             []string
+	syncing                bool
 
 	// Notification tracking
 	notifiedEvents  map[string]time.Time
@@ -266,14 +275,30 @@ type App struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// reloadMu serializes concurrent Reload calls.
+	reloadMu gosync.Mutex
+	// reloadCh signals the sync goroutine to reset its ticker after a reload.
+	reloadCh chan struct{}
+
 	quitOnce gosync.Once
 	quitCh   chan struct{}
 	quitFn   func()
 }
 
+// config returns the current configuration. Safe for concurrent use.
+func (a *App) config() *config.Config {
+	return a.cfg.Load()
+}
+
+// getSyncer returns the current syncer. Safe for concurrent use.
+func (a *App) getSyncer() *sync.Syncer {
+	return a.syncer.Load()
+}
+
 // selectBackend determines which UI backend to use based on config.
 func (a *App) selectBackend() (ui.UI, error) {
-	backend := a.cfg.UI.Backend
+	cfg := a.config()
+	backend := cfg.UI.Backend
 
 	switch backend {
 	case "gtk":
@@ -282,21 +307,21 @@ func (a *App) selectBackend() (ui.UI, error) {
 		}
 		slog.Info("using GTK backend")
 		return ui.NewGTK(ui.Config{
-			TimeRange:          a.cfg.UI.TimeRange,
-			EventEndGrace:      a.cfg.UI.EventEndGrace,
-			HoverDismissDelay:  *a.cfg.UI.HoverDismissDelay,
-			NotificationBefore: a.cfg.Notifications.Before,
-			CSSFile:            a.cfg.UI.CSSFile,
+			TimeRange:          cfg.UI.TimeRange,
+			EventEndGrace:      cfg.UI.EventEndGrace,
+			HoverDismissDelay:  *cfg.UI.HoverDismissDelay,
+			NotificationBefore: cfg.Notifications.Before,
+			CSSFile:            cfg.UI.CSSFile,
 		}), nil
 
 	case "menu":
 		slog.Info("using menu backend")
 		return menu.New(menu.Config{
-			Program:            a.cfg.UI.Menu.Program,
-			Args:               a.cfg.UI.Menu.Args,
-			TimeRange:          a.cfg.UI.TimeRange,
-			EventEndGrace:      a.cfg.UI.EventEndGrace,
-			NotificationBefore: a.cfg.Notifications.Before,
+			Program:            cfg.UI.Menu.Program,
+			Args:               cfg.UI.Menu.Args,
+			TimeRange:          cfg.UI.TimeRange,
+			EventEndGrace:      cfg.UI.EventEndGrace,
+			NotificationBefore: cfg.Notifications.Before,
 		})
 
 	case "auto", "":
@@ -304,20 +329,20 @@ func (a *App) selectBackend() (ui.UI, error) {
 		if ui.GTKAvailable() {
 			slog.Info("auto-selected GTK backend")
 			return ui.NewGTK(ui.Config{
-				TimeRange:          a.cfg.UI.TimeRange,
-				EventEndGrace:      a.cfg.UI.EventEndGrace,
-				HoverDismissDelay:  *a.cfg.UI.HoverDismissDelay,
-				NotificationBefore: a.cfg.Notifications.Before,
-				CSSFile:            a.cfg.UI.CSSFile,
+				TimeRange:          cfg.UI.TimeRange,
+				EventEndGrace:      cfg.UI.EventEndGrace,
+				HoverDismissDelay:  *cfg.UI.HoverDismissDelay,
+				NotificationBefore: cfg.Notifications.Before,
+				CSSFile:            cfg.UI.CSSFile,
 			}), nil
 		}
 		slog.Info("GTK not available, falling back to menu backend")
 		return menu.New(menu.Config{
-			Program:            a.cfg.UI.Menu.Program,
-			Args:               a.cfg.UI.Menu.Args,
-			TimeRange:          a.cfg.UI.TimeRange,
-			EventEndGrace:      a.cfg.UI.EventEndGrace,
-			NotificationBefore: a.cfg.Notifications.Before,
+			Program:            cfg.UI.Menu.Program,
+			Args:               cfg.UI.Menu.Args,
+			TimeRange:          cfg.UI.TimeRange,
+			EventEndGrace:      cfg.UI.EventEndGrace,
+			NotificationBefore: cfg.Notifications.Before,
 		})
 
 	default:
@@ -333,14 +358,15 @@ func (a *App) activate() error {
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 
 	// Create syncer
-	a.syncer, err = sync.NewSyncer(a.cfg)
+	syncer, err := sync.NewSyncer(a.config())
 	if err != nil {
 		return fmt.Errorf("create syncer: %w", err)
 	}
 
-	if a.syncer.SourceCount() == 0 {
+	if syncer.SourceCount() == 0 {
 		return fmt.Errorf("no calendar sources configured")
 	}
+	a.syncer.Store(syncer)
 
 	// Initialize tray
 	a.tray, err = tray.New()
@@ -404,36 +430,24 @@ func (a *App) activate() error {
 	}
 
 	// Initialize notifications
-	if a.cfg.Notifications.Enabled {
-		a.notifier, err = notify.New("CalBar")
-		if err != nil {
-			slog.Warn("failed to initialize notifications", "error", err)
-		} else {
-			// Watch for notification actions (e.g., "Join Meeting" button)
-			a.notifier.WatchActions(func(id uint32, actionKey string) {
-				if actionKey == "join" {
-					a.mu.RLock()
-					url := a.notificationIDs[id]
-					a.mu.RUnlock()
-
-					if url != "" {
-						slog.Debug("opening meeting from notification", "url", url)
-						links.Open(url)
-					}
-				}
-			})
-		}
+	if a.config().Notifications.Enabled {
+		a.notifier = a.setupNotifier()
 	}
 
 	// Start sync goroutine
 	go func() {
 		a.triggerSync()
-		ticker := time.NewTicker(a.syncer.Interval())
+		ticker := time.NewTicker(a.getSyncer().Interval())
 		defer ticker.Stop()
 
 		for {
 			select {
 			case <-ticker.C:
+				a.triggerSync()
+			case <-a.reloadCh:
+				// Config reloaded: pick up the (possibly new) interval and
+				// sync immediately against the new sources.
+				ticker.Reset(a.getSyncer().Interval())
 				a.triggerSync()
 			case <-a.ctx.Done():
 				return
@@ -445,11 +459,35 @@ func (a *App) activate() error {
 	go a.notificationLoop()
 
 	slog.Info("calbar running",
-		"sources", a.syncer.SourceCount(),
-		"sync_interval", a.syncer.Interval(),
+		"sources", a.getSyncer().SourceCount(),
+		"sync_interval", a.getSyncer().Interval(),
 	)
 
 	return nil
+}
+
+// setupNotifier creates the desktop notifier and wires up notification action
+// handling. Returns nil (and logs a warning) if the notifier cannot be created.
+func (a *App) setupNotifier() *notify.Notifier {
+	n, err := notify.New("CalBar")
+	if err != nil {
+		slog.Warn("failed to initialize notifications", "error", err)
+		return nil
+	}
+	// Watch for notification actions (e.g., "Join Meeting" button)
+	n.WatchActions(func(id uint32, actionKey string) {
+		if actionKey == "join" {
+			a.mu.RLock()
+			url := a.notificationIDs[id]
+			a.mu.RUnlock()
+
+			if url != "" {
+				slog.Debug("opening meeting from notification", "url", url)
+				links.Open(url)
+			}
+		}
+	})
+	return n
 }
 
 // CopyConfigPath copies the resolved config path to the clipboard.
@@ -458,6 +496,31 @@ func (a *App) CopyConfigPath() error {
 		return fmt.Errorf("config path is not set")
 	}
 	return clipboard.Copy(a.configPath)
+}
+
+// watchSignals handles OS signals until the app quits. SIGINT and SIGTERM
+// trigger shutdown; SIGHUP reloads the configuration in place. It returns when
+// the app is quitting (either via a signal or another path closing quitCh).
+func (a *App) watchSignals() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+
+	for {
+		select {
+		case sig := <-sigCh:
+			if sig == syscall.SIGHUP {
+				slog.Info("received SIGHUP, reloading configuration")
+				a.Reload()
+				continue
+			}
+			slog.Info("received signal, shutting down", "signal", sig.String())
+			a.Quit()
+			return
+		case <-a.quitCh:
+			return
+		}
+	}
 }
 
 // Quit requests application shutdown through the active runtime loop.
@@ -487,6 +550,145 @@ func (a *App) cleanup() {
 	if a.control != nil {
 		a.control.Close()
 	}
+}
+
+// Reload re-reads the configuration file and applies hot-reloadable changes in
+// place, without restarting the daemon (the tray icon and any UI session are
+// preserved). It is triggered by SIGHUP, the D-Bus Reload method, or
+// `calbar reload`.
+//
+// Hot-reloadable: calendar sources, filters, sync interval/time_range/output,
+// ui.time_range, ui.event_end_grace, and notification settings. Settings that
+// are fixed when a component is constructed (ui.backend, ui.css_file,
+// ui.menu.program/args, ui.hover_dismiss_delay) cannot be applied live; if any
+// of them changed, a warning is logged and the running value is kept until the
+// next restart.
+//
+// Reload is all-or-nothing: if the new config fails to parse, has no usable
+// sources, or the syncer cannot be built, the current configuration is left
+// untouched.
+func (a *App) Reload() {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
+	slog.Info("reloading configuration", "path", a.configPath)
+
+	newCfg, err := config.LoadFrom(a.configPath)
+	if err != nil {
+		slog.Error("reload failed; keeping current configuration", "error", err)
+		return
+	}
+
+	newSyncer, err := sync.NewSyncer(newCfg)
+	if err != nil {
+		slog.Error("reload failed; keeping current configuration", "error", err)
+		return
+	}
+	if newSyncer.SourceCount() == 0 {
+		slog.Error("reload failed; keeping current configuration", "error", "no calendar sources configured")
+		return
+	}
+
+	oldCfg := a.config()
+
+	// Warn about settings that only take effect on restart.
+	logRestartRequiredChanges(oldCfg, newCfg)
+
+	// Swap config and syncer atomically for concurrent readers.
+	a.cfg.Store(newCfg)
+	a.syncer.Store(newSyncer)
+
+	// Create or tear down the notifier if notifications were toggled.
+	a.reconcileNotifier(oldCfg, newCfg)
+
+	// Snapshot the current hidden entries so the post-reload sync can reconcile
+	// hidden state against the new config (dropping entries the new config no
+	// longer produces). The live list is left intact so the popup keeps hiding
+	// those events until the reconcile happens.
+	a.mu.Lock()
+	a.pendingHiddenReconcile = slices.Clone(a.hiddenEntries)
+	if a.pendingHiddenReconcile == nil {
+		// Ensure non-nil so onSyncComplete recognises a pending reconcile even
+		// when there are currently no hidden entries.
+		a.pendingHiddenReconcile = []hiddenEntry{}
+	}
+	a.mu.Unlock()
+
+	// Nudge the sync goroutine to pick up the (possibly new) interval and sync
+	// immediately against the new sources. Non-blocking: a pending signal is
+	// sufficient.
+	select {
+	case a.reloadCh <- struct{}{}:
+	default:
+	}
+
+	slog.Info("configuration reloaded",
+		"sources", newSyncer.SourceCount(),
+		"sync_interval", newSyncer.Interval(),
+	)
+}
+
+// reconcileNotifier creates or tears down the desktop notifier when the
+// notifications.enabled setting changes during a reload.
+func (a *App) reconcileNotifier(oldCfg, newCfg *config.Config) {
+	if oldCfg.Notifications.Enabled == newCfg.Notifications.Enabled {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if newCfg.Notifications.Enabled {
+		if a.notifier == nil {
+			a.notifier = a.setupNotifier()
+		}
+		return
+	}
+
+	if a.notifier != nil {
+		a.notifier.Close()
+		a.notifier = nil
+	}
+}
+
+// logRestartRequiredChanges warns when settings that are fixed at construction
+// time differ between the old and new config, since a live reload cannot apply
+// them.
+func logRestartRequiredChanges(oldCfg, newCfg *config.Config) {
+	if changed := restartRequiredChanges(oldCfg, newCfg); len(changed) > 0 {
+		slog.Warn("some changed settings require a restart to take effect", "settings", changed)
+	}
+}
+
+// restartRequiredChanges returns the names of settings that differ between the
+// old and new config but can only be applied by restarting (they are baked into
+// a component when it is constructed).
+func restartRequiredChanges(oldCfg, newCfg *config.Config) []string {
+	var changed []string
+	if oldCfg.UI.Backend != newCfg.UI.Backend {
+		changed = append(changed, "ui.backend")
+	}
+	if oldCfg.UI.CSSFile != newCfg.UI.CSSFile {
+		changed = append(changed, "ui.css_file")
+	}
+	if oldCfg.UI.Menu.Program != newCfg.UI.Menu.Program {
+		changed = append(changed, "ui.menu.program")
+	}
+	if !slices.Equal(oldCfg.UI.Menu.Args, newCfg.UI.Menu.Args) {
+		changed = append(changed, "ui.menu.args")
+	}
+	if !durationPtrEqual(oldCfg.UI.HoverDismissDelay, newCfg.UI.HoverDismissDelay) {
+		changed = append(changed, "ui.hover_dismiss_delay")
+	}
+	return changed
+}
+
+// durationPtrEqual reports whether two optional durations are equal.
+func durationPtrEqual(x, y *time.Duration) bool {
+	if x == nil || y == nil {
+		return x == y
+	}
+	return *x == *y
 }
 
 // hideEvent hides an event by UID (ephemeral, until restart).
@@ -581,7 +783,7 @@ func (a *App) gcHiddenEntries() {
 	}
 
 	now := time.Now()
-	eventEndGrace := a.cfg.UI.EventEndGrace
+	eventEndGrace := a.config().UI.EventEndGrace
 
 	a.hiddenEntries = slices.DeleteFunc(a.hiddenEntries, func(h hiddenEntry) bool {
 		e, exists := eventByUID[h.uid]
@@ -594,6 +796,28 @@ func (a *App) gcHiddenEntries() {
 			return true
 		}
 		return false
+	})
+}
+
+// reconcileHiddenEntries drops hidden entries whose events are no longer present
+// in the current sync results (e.g. their source was removed or they're now
+// excluded by a changed filter). Unlike gcHiddenEntries it does not apply the
+// time-based "ended" check — it only removes entries the active config no longer
+// produces. Used on a reload-triggered sync against the pre-reload snapshot.
+// Must be called with Lock held.
+func (a *App) reconcileHiddenEntries() {
+	if len(a.hiddenEntries) == 0 {
+		return
+	}
+
+	present := make(map[string]struct{}, len(a.events))
+	for _, e := range a.events {
+		present[e.UID] = struct{}{}
+	}
+
+	a.hiddenEntries = slices.DeleteFunc(a.hiddenEntries, func(h hiddenEntry) bool {
+		_, ok := present[h.uid]
+		return !ok
 	})
 }
 
@@ -623,7 +847,7 @@ func (a *App) triggerSync() {
 	}
 
 	go func() {
-		events, failures, err := a.syncer.Sync(a.ctx)
+		events, failures, err := a.getSyncer().Sync(a.ctx)
 		a.onSyncComplete(events, failures, err)
 	}()
 }
@@ -681,6 +905,16 @@ func (a *App) onSyncComplete(events []calendar.Event, failures []sync.SourceFail
 		a.lastSyncErr = nil
 		a.syncErrors = syncErrors
 
+		// If a reload captured a snapshot of hidden entries, reconcile now:
+		// drop hidden entries whose events the new config no longer produces.
+		// Events from failed sources are carried forward above, so a transient
+		// source failure on the reload sync does not drop hidden state. Ordinary
+		// periodic syncs (no pending snapshot) never reap hidden entries.
+		if a.pendingHiddenReconcile != nil {
+			a.reconcileHiddenEntries()
+			a.pendingHiddenReconcile = nil
+		}
+
 		if len(failures) > 0 {
 			slog.Warn("some sources failed, keeping stale events", "failed_sources", failedSources)
 		}
@@ -708,7 +942,7 @@ func (a *App) updateUI() {
 	a.ui.SetHiddenEvents(hidden)
 
 	// Update stale state
-	isStale := len(syncErrors) > 0 || lastSyncErr != nil || time.Since(lastSync) > 2*a.syncer.Interval()
+	isStale := len(syncErrors) > 0 || lastSyncErr != nil || time.Since(lastSync) > 2*a.getSyncer().Interval()
 	a.ui.SetStale(isStale)
 	a.ui.SetSyncErrors(syncErrors)
 
@@ -731,7 +965,7 @@ func (a *App) updateTrayState() {
 	a.mu.RUnlock()
 
 	now := time.Now()
-	eventEndGrace := a.cfg.UI.EventEndGrace
+	eventEndGrace := a.config().UI.EventEndGrace
 
 	for _, e := range events {
 		// Keep events visible for a grace period after they end
@@ -756,8 +990,9 @@ func (a *App) updateTrayTooltip() {
 	a.mu.RUnlock()
 
 	now := time.Now()
-	cutoff := now.Add(a.cfg.UI.TimeRange)
-	eventEndGrace := a.cfg.UI.EventEndGrace
+	cfg := a.config()
+	cutoff := now.Add(cfg.UI.TimeRange)
+	eventEndGrace := cfg.UI.EventEndGrace
 
 	for _, e := range events {
 		// Skip all-day events for tooltip
@@ -808,7 +1043,15 @@ func (a *App) notificationLoop() {
 
 // checkNotifications sends notifications for upcoming events.
 func (a *App) checkNotifications() {
-	if a.notifier == nil || !a.cfg.Notifications.Enabled {
+	cfg := a.config()
+	if !cfg.Notifications.Enabled {
+		return
+	}
+
+	a.mu.RLock()
+	notifier := a.notifier
+	a.mu.RUnlock()
+	if notifier == nil {
 		return
 	}
 
@@ -817,7 +1060,7 @@ func (a *App) checkNotifications() {
 	a.mu.RUnlock()
 
 	now := time.Now()
-	eventEndGrace := a.cfg.UI.EventEndGrace
+	eventEndGrace := cfg.UI.EventEndGrace
 
 	for _, e := range events {
 		// Keep events visible for a grace period after they end
@@ -836,7 +1079,7 @@ func (a *App) checkNotifications() {
 			}
 
 			startsIn := e.Start.Sub(now)
-			a.sendNotification(e, startsIn)
+			a.sendNotification(notifier, e, startsIn)
 			a.notifiedEvents[key] = now
 		}
 	}
@@ -851,10 +1094,11 @@ func (a *App) checkNotifications() {
 }
 
 func (a *App) notificationTriggers(event calendar.Event) []time.Time {
-	if a.cfg.Notifications.Before != nil {
-		triggers := make([]time.Time, 0, len(a.cfg.Notifications.Before))
-		for _, before := range a.cfg.Notifications.Before {
-			triggers = append(triggers, event.Start.Add(-before))
+	before := a.config().Notifications.Before
+	if before != nil {
+		triggers := make([]time.Time, 0, len(before))
+		for _, b := range before {
+			triggers = append(triggers, event.Start.Add(-b))
 		}
 		return dedupeTimes(triggers)
 	}
@@ -883,7 +1127,7 @@ func dedupeTimes(times []time.Time) []time.Time {
 }
 
 // sendNotification sends a notification for an event.
-func (a *App) sendNotification(event calendar.Event, startsIn time.Duration) {
+func (a *App) sendNotification(notifier *notify.Notifier, event calendar.Event, startsIn time.Duration) {
 	body := fmt.Sprintf("Starts in %s", formatDuration(startsIn))
 
 	notif := notify.Notification{
@@ -908,7 +1152,7 @@ func (a *App) sendNotification(event calendar.Event, startsIn time.Duration) {
 		notif.Urgency = notify.UrgencyCritical
 	}
 
-	id, err := a.notifier.Send(notif)
+	id, err := notifier.Send(notif)
 	if err != nil {
 		slog.Warn("failed to send notification", "error", err)
 		return

@@ -4,10 +4,6 @@ package main
 
 import (
 	"fmt"
-	"log/slog"
-	"os"
-	"os/signal"
-	"syscall"
 )
 
 // Run starts the application without GTK.
@@ -16,14 +12,7 @@ func (a *App) Run() error {
 		return fmt.Errorf("activation failed: %w", err)
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case <-sigCh:
-		slog.Info("received signal, shutting down")
-		a.Quit()
-	case <-a.quitCh:
-	}
+	a.watchSignals()
 
 	a.cleanup()
 	return nil

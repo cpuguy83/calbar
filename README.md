@@ -220,8 +220,16 @@ calbar hide
 calbar toggle
 calbar search
 calbar sync
+calbar reload
 calbar quit
 ```
+
+`calbar reload` re-reads the config file and applies changes without restarting
+(sources, filters, sync interval/time range, event grace, and notification
+settings). Settings baked into the UI at startup — `ui.backend`, `ui.css_file`,
+`ui.menu.program`/`args`, and `ui.hover_dismiss_delay` — still require a restart;
+a reload logs a warning if any of them changed. Sending `SIGHUP` to the running
+process does the same as `calbar reload`.
 
 Example Hyprland binds:
 
@@ -241,7 +249,14 @@ systemctl --user status calbar
 
 # View logs
 journalctl --user -u calbar -f
+
+# Reload the config without restarting (preserves the tray/GTK session)
+systemctl --user reload calbar
 ```
+
+> When installed via the Home Manager module, editing `services.calbar.settings`
+> automatically reloads the running service (config changes), while CSS changes
+> restart it.
 
 ## Calendar Source Setup
 

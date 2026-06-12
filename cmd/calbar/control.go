@@ -42,6 +42,11 @@ func (s *controlService) Sync() *dbus.Error {
 	return nil
 }
 
+func (s *controlService) Reload() *dbus.Error {
+	s.app.Reload()
+	return nil
+}
+
 func (s *controlService) Quit() *dbus.Error {
 	s.app.Quit()
 	return nil
@@ -122,6 +127,7 @@ var controlCommandMethods = map[string]string{
 	"toggle": "Toggle",
 	"search": "Search",
 	"sync":   "Sync",
+	"reload": "Reload",
 	"quit":   "Quit",
 }
 
@@ -131,6 +137,7 @@ var controlCommandNames = []string{
 	"toggle",
 	"search",
 	"sync",
+	"reload",
 	"quit",
 }
 
@@ -140,6 +147,7 @@ var controlCommandDescriptions = map[string]string{
 	"toggle": "Toggle the configured CalBar UI",
 	"search": "Show the configured CalBar UI and focus search when supported",
 	"sync":   "Trigger a calendar sync",
+	"reload": "Reload the configuration file without restarting",
 	"quit":   "Quit the running CalBar instance",
 }
 
@@ -149,5 +157,6 @@ var controlMethods = []introspect.Method{
 	{Name: "Toggle"},
 	{Name: "Search"},
 	{Name: "Sync"},
+	{Name: "Reload"},
 	{Name: "Quit"},
 }
