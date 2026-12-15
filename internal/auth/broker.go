@@ -251,7 +251,7 @@ func (b *Broker) getAuthParameters(account map[string]any) map[string]any {
 
 	scopes := b.scopes
 	if len(scopes) == 0 {
-		scopes = []string{"https://graph.microsoft.com/.default"}
+		scopes = []string{DefaultGraphScope}
 	}
 
 	params := map[string]any{

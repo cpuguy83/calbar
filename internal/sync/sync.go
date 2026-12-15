@@ -232,7 +232,18 @@ func createSources(cfgs []config.SourceConfig) ([]sourceWithFilter, error) {
 			src = calendar.NewICloudSource(resolved.Name, username, password, resolved.Calendars)
 
 		case "ms365":
-			src = calendar.NewMS365Source(resolved.Name)
+			src = calendar.NewMS365Source(resolved.Name, resolved.Browser)
+
+		case "a365":
+			src = calendar.NewA365Source(calendar.A365Config{
+				Name:        resolved.Name,
+				Endpoint:    url,
+				ClientID:    resolved.ClientID,
+				TenantID:    resolved.TenantID,
+				Scopes:      resolved.Scopes,
+				RedirectURI: resolved.RedirectURI,
+				Browser:     resolved.Browser,
+			})
 
 		default:
 			slog.Warn("unknown source type", "type", resolved.Type, "name", resolved.Name)

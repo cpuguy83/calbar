@@ -121,6 +121,54 @@ Join: https://teams.microsoft.com/meet/body-url?p=body`},
 	}
 }
 
+func TestConvertEvent_ParsesHTMLTeamsFooterWithoutRawTags(t *testing.T) {
+	s := &MS365Source{name: "a365"}
+
+	event, err := s.convertEvent(graphEvent{
+		ID:      "id-html",
+		Subject: "HTML Teams event",
+		Start:   graphDateTime{DateTime: "2026-12-15T17:00:00.0000000", TimeZone: "UTC"},
+		End:     graphDateTime{DateTime: "2026-12-15T18:00:00.0000000", TimeZone: "UTC"},
+		Body: &graphBody{
+			ContentType: "html",
+			Content: `<html><head><style>.x { color: red; }</style></head><body>
+<div>Agenda &amp; notes</div>
+<div>________________________________________________________________________________</div>
+<div>Microsoft Teams Need help?</div>
+<div><a href="https://teams.microsoft.com/l/meetup-join/html-link?a=1&amp;b=2">Join the meeting now</a></div>
+<div>Meeting ID: <span>123 456 789 012</span></div>
+<div>Passcode: <span style="font-weight:bold">TestPass12</span></div>
+<div>Dial in by phone</div>
+<div><a href="tel:+15550100100,,123456789#">+1&nbsp;555-010-0100,,123456789#</a> United States, Seattle</div>
+<div>Find a local number</div>
+<div>Phone conference ID: <span>123 456 789#</span></div>
+</body></html>`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("convertEvent error: %v", err)
+	}
+
+	if event.Description != "Agenda & notes" {
+		t.Fatalf("Description = %q, want %q", event.Description, "Agenda & notes")
+	}
+	if event.Meeting.URL != "https://teams.microsoft.com/l/meetup-join/html-link?a=1&b=2" {
+		t.Fatalf("Meeting.URL = %q", event.Meeting.URL)
+	}
+	if event.Meeting.ID != "123 456 789 012" {
+		t.Fatalf("Meeting.ID = %q", event.Meeting.ID)
+	}
+	if event.Meeting.Passcode != "TestPass12" {
+		t.Fatalf("Meeting.Passcode = %q", event.Meeting.Passcode)
+	}
+	if event.Meeting.DialIn != "+1 555-010-0100,,123456789# United States, Seattle" {
+		t.Fatalf("Meeting.DialIn = %q", event.Meeting.DialIn)
+	}
+	if event.Meeting.PhoneConferenceID != "123 456 789#" {
+		t.Fatalf("Meeting.PhoneConferenceID = %q", event.Meeting.PhoneConferenceID)
+	}
+}
+
 func TestConvertEvent_RemovesTeamsNeedHelpFooter(t *testing.T) {
 	s := &MS365Source{name: "ms365"}
 

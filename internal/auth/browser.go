@@ -17,19 +17,64 @@ import (
 // BrowserAuth provides authentication via MSAL interactive browser auth.
 // This is used as a fallback when the broker is not available.
 type BrowserAuth struct {
-	client   public.Client
-	clientID string
-	scopes   []string
+	client      public.Client
+	clientID    string
+	authority   string
+	redirectURI string
+	scopes      []string
+	openURL     func(string) error
 
 	mu          sync.Mutex
 	cachedToken *Token
 	account     public.Account
 }
 
+// BrowserAuthOption configures a BrowserAuth client.
+type BrowserAuthOption func(*BrowserAuth)
+
+// WithOpenURL overrides how interactive browser authentication opens URLs.
+func WithOpenURL(fn func(string) error) BrowserAuthOption {
+	return func(b *BrowserAuth) {
+		b.openURL = fn
+	}
+}
+
+// WithAuthority overrides the Entra authority URL (for example, a tenant-specific authority).
+func WithAuthority(authority string) BrowserAuthOption {
+	return func(b *BrowserAuth) {
+		if authority != "" {
+			b.authority = authority
+		}
+	}
+}
+
+// WithRedirectURI sets the loopback redirect URI (for example, http://localhost:8400/).
+func WithRedirectURI(redirectURI string) BrowserAuthOption {
+	return func(b *BrowserAuth) {
+		if redirectURI != "" {
+			b.redirectURI = redirectURI
+		}
+	}
+}
+
 // NewBrowserAuth creates a new interactive browser auth client.
-func NewBrowserAuth(clientID string, scopes []string) (*BrowserAuth, error) {
+func NewBrowserAuth(clientID string, scopes []string, opts ...BrowserAuthOption) (*BrowserAuth, error) {
 	if clientID == "" {
 		clientID = DefaultBrowserClientID
+	}
+	if len(scopes) == 0 {
+		scopes = []string{DefaultGraphScope}
+	}
+
+	b := &BrowserAuth{
+		clientID:  clientID,
+		authority: DefaultAuthority,
+		scopes:    scopes,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(b)
+		}
 	}
 
 	// Set up cache file
@@ -38,24 +83,21 @@ func NewBrowserAuth(clientID string, scopes []string) (*BrowserAuth, error) {
 		slog.Warn("could not determine cache file path", "error", err)
 	}
 
-	var opts []public.Option
-	opts = append(opts, public.WithAuthority(DefaultAuthority))
+	var msalOpts []public.Option
+	msalOpts = append(msalOpts, public.WithAuthority(b.authority))
 
 	if cacheFile != "" {
 		accessor := &tokenCacheAccessor{path: cacheFile}
-		opts = append(opts, public.WithCache(accessor))
+		msalOpts = append(msalOpts, public.WithCache(accessor))
 	}
 
-	client, err := public.New(clientID, opts...)
+	client, err := public.New(clientID, msalOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("create MSAL client: %w", err)
 	}
+	b.client = client
 
-	return &BrowserAuth{
-		client:   client,
-		clientID: clientID,
-		scopes:   scopes,
-	}, nil
+	return b, nil
 }
 
 // GetToken acquires an access token, using cached token if valid.
@@ -102,7 +144,14 @@ func (b *BrowserAuth) GetToken(ctx context.Context) (*Token, error) {
 
 // acquireTokenInteractive performs browser-based interactive auth.
 func (b *BrowserAuth) acquireTokenInteractive(ctx context.Context) (*Token, error) {
-	result, err := b.client.AcquireTokenInteractive(ctx, b.scopes)
+	var opts []public.AcquireInteractiveOption
+	if b.redirectURI != "" {
+		opts = append(opts, public.WithRedirectURI(b.redirectURI))
+	}
+	if b.openURL != nil {
+		opts = append(opts, public.WithOpenURL(b.openURL))
+	}
+	result, err := b.client.AcquireTokenInteractive(ctx, b.scopes, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("interactive browser auth: %w", err)
 	}

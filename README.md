@@ -268,9 +268,13 @@ For ICS export:
 3. Add to config as an `ics` type source
 
 For native MS365 integration:
-1. Add to config as an `ms365` type source
+1. Add to config as an `ms365` type source (optionally set `browser: "Microsoft Edge"` — or another app/command — to open interactive auth in a specific browser, falling back to the default browser if unavailable)
 2. On Linux, CalBar tries Microsoft Identity Broker first
-3. If the broker is unavailable, CalBar opens the browser using an Outlook public client that supports localhost loopback redirects and reuses the MSAL token cache afterward
+3. If the broker is unavailable, CalBar opens the browser using the Microsoft Office public client with the Microsoft Graph `.default` scope and reuses the MSAL token cache afterward
+
+For Microsoft Agent 365 (`a365`) Calendar MCP integration (useful when direct Graph auth is blocked by Conditional Access token protection):
+1. Add an `a365` type source (optionally set `browser: "Microsoft Edge"`, `client_id`, `tenant_id`, `redirect_uri`, `url`, `scopes`)
+2. CalBar authenticates via MSAL browser auth using the Work IQ public client (`ba081686-5d24-4bc6-a0d6-d034ecffed87`) against `ea9ffc3e-8a23-4a7d-836d-234d7c7565c1/McpServers.Calendar.All` by default and queries `mcp_CalendarTools` (`ListCalendarView`) over HTTP JSON-RPC
 
 ### Google Calendar
 

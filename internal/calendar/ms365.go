@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cpuguy83/calbar/internal/auth"
+	"github.com/cpuguy83/calbar/internal/links"
 )
 
 const (
@@ -32,6 +33,7 @@ type tokenProvider interface {
 // MS365Source fetches events from Microsoft 365 calendar via Graph API.
 type MS365Source struct {
 	name     string
+	browser  string
 	auth     tokenProvider
 	client   *http.Client
 	initOnce sync.Once
@@ -39,9 +41,10 @@ type MS365Source struct {
 }
 
 // NewMS365Source creates a new MS365 calendar source.
-func NewMS365Source(name string) *MS365Source {
+func NewMS365Source(name, browser string) *MS365Source {
 	return &MS365Source{
-		name: name,
+		name:    name,
+		browser: browser,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -63,8 +66,17 @@ func (s *MS365Source) initAuth(ctx context.Context) error {
 		}
 
 		// Fall back to interactive browser auth.
+		// The default Microsoft Office public client requests its configured
+		// Microsoft Graph permissions via the .default scope.
 		slog.Info("broker not available, using interactive browser auth")
-		browserAuth, err := auth.NewBrowserAuth("", scopes)
+		var browserOpts []auth.BrowserAuthOption
+		if s.browser != "" {
+			browser := s.browser
+			browserOpts = append(browserOpts, auth.WithOpenURL(func(url string) error {
+				return links.OpenWithBrowser(url, browser)
+			}))
+		}
+		browserAuth, err := auth.NewBrowserAuth("", []string{auth.DefaultGraphScope}, browserOpts...)
 		if err != nil {
 			s.initErr = fmt.Errorf("initialize browser auth: %w", err)
 			return
@@ -271,9 +283,14 @@ func (s *MS365Source) fetchPage(ctx context.Context, accessToken, reqURL string)
 
 // convertEvent converts a Graph API event to our Event type.
 func (s *MS365Source) convertEvent(ge graphEvent) (Event, error) {
+	return convertGraphEvent(s.name, ge)
+}
+
+// convertGraphEvent converts a Microsoft Graph calendar event into a CalBar Event.
+func convertGraphEvent(sourceName string, ge graphEvent) (Event, error) {
 	event := Event{
 		Summary: ge.Subject,
-		Source:  s.name,
+		Source:  sourceName,
 		AllDay:  ge.IsAllDay,
 		URL:     ge.WebLink,
 	}
@@ -297,7 +314,7 @@ func (s *MS365Source) convertEvent(ge graphEvent) (Event, error) {
 		event.UID = fmt.Sprintf("%s_%d", ge.ID, start.Unix())
 	} else {
 		// Non-recurring event - use subject + start as stable identifier
-		event.UID = fmt.Sprintf("%s_%s_%d", s.name, ge.Subject, start.Unix())
+		event.UID = fmt.Sprintf("%s_%s_%d", sourceName, ge.Subject, start.Unix())
 	}
 
 	// Parse end time
@@ -313,13 +330,14 @@ func (s *MS365Source) convertEvent(ge graphEvent) (Event, error) {
 	}
 
 	// Description - prefer body content over preview
-	var description string
+	var description, contentType string
 	if ge.Body != nil && ge.Body.Content != "" {
 		description = ge.Body.Content
+		contentType = ge.Body.ContentType
 	} else {
 		description = ge.BodyPreview
 	}
-	event.Meeting, event.Description = parseMS365MeetingDetails(description)
+	event.Meeting, event.Description = parseMS365MeetingDetailsWithType(description, contentType)
 
 	// Organizer
 	if ge.Organizer != nil {
@@ -354,19 +372,31 @@ func (s *MS365Source) convertEvent(ge graphEvent) (Event, error) {
 // parseGraphDateTime parses a Graph API datetime value.
 // Times are stored in UTC; conversion to local happens at display time.
 func parseGraphDateTime(gdt graphDateTime) (time.Time, error) {
-	// Graph API returns datetime in UTC (as we requested via Prefer header)
-	// Format: "2024-01-15T09:00:00.0000000"
+	// First handle timestamps that already include an explicit offset or Z.
+	for _, format := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(format, gdt.DateTime); err == nil {
+			return t.UTC(), nil
+		}
+	}
+
+	loc := time.UTC
+	if tz := normalizeTZID(gdt.TimeZone); tz != "" && !strings.EqualFold(tz, "UTC") {
+		if loaded, err := time.LoadLocation(tz); err == nil {
+			loc = loaded
+		}
+	}
 
 	formats := []string{
 		"2006-01-02T15:04:05.0000000",
+		"2006-01-02T15:04:05.999999999",
 		"2006-01-02T15:04:05",
 		"2006-01-02",
 	}
 
 	for _, format := range formats {
-		t, err := time.ParseInLocation(format, gdt.DateTime, time.UTC)
+		t, err := time.ParseInLocation(format, gdt.DateTime, loc)
 		if err == nil {
-			return t, nil
+			return t.UTC(), nil
 		}
 	}
 
