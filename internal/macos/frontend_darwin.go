@@ -47,6 +47,7 @@ type Event struct {
 	MeetingDialIn   string `json:"meetingDialIn,omitempty"`
 	MeetingPhoneID  string `json:"meetingPhoneID,omitempty"`
 	AllDay          bool   `json:"allDay,omitempty"`
+	Ongoing         bool   `json:"ongoing,omitempty"`
 	Stale           bool   `json:"stale,omitempty"`
 }
 

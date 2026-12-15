@@ -110,16 +110,41 @@ func (n *Native) sendEvents() {
 	events := slices.Clone(n.events)
 	n.mu.RUnlock()
 
-	now := time.Now()
-	cutoff := now.Add(n.cfg.TimeRange)
+	items := filterNativeEvents(events, time.Now(), n.cfg.TimeRange, n.cfg.EventEndGrace)
+	_ = n.frontend.Send(macos.Command{Type: "set_events", Events: items})
+}
+
+func filterNativeEvents(events []calendar.Event, now time.Time, timeRange, eventEndGrace time.Duration) []macos.Event {
+	cutoff := now.Add(timeRange)
+	localNow := now.Local()
+	today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.Local)
+
 	items := make([]macos.Event, 0, len(events))
 	for _, event := range events {
-		if event.End.Add(n.cfg.EventEndGrace).Before(now) || event.Start.After(cutoff) {
+		if event.End.Add(eventEndGrace).Before(now) || event.Start.After(cutoff) {
+			continue
+		}
+		if isNativeAllDay(event) && !eventSpansDay(event, today) {
 			continue
 		}
 		items = append(items, nativeEvent(event, now))
 	}
-	_ = n.frontend.Send(macos.Command{Type: "set_events", Events: items})
+	return items
+}
+
+func isNativeAllDay(event calendar.Event) bool {
+	return event.AllDay || event.Duration() >= 24*time.Hour
+}
+
+func eventSpansDay(event calendar.Event, day time.Time) bool {
+	localStart := event.Start.Local()
+	localEnd := event.End.Local()
+	eventStart := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 0, 0, 0, 0, time.Local)
+	eventEnd := time.Date(localEnd.Year(), localEnd.Month(), localEnd.Day(), 0, 0, 0, 0, time.Local)
+	if localEnd.Hour() != 0 || localEnd.Minute() != 0 || localEnd.Second() != 0 {
+		eventEnd = eventEnd.Add(24 * time.Hour)
+	}
+	return !day.Before(eventStart) && day.Before(eventEnd)
 }
 
 func (n *Native) sendHiddenEvents() {
@@ -136,6 +161,7 @@ func (n *Native) sendHiddenEvents() {
 }
 
 func nativeEvent(event calendar.Event, now time.Time) macos.Event {
+	allDay := isNativeAllDay(event)
 	return macos.Event{
 		UID:             event.UID,
 		Summary:         event.Summary,
@@ -144,7 +170,7 @@ func nativeEvent(event calendar.Event, now time.Time) macos.Event {
 		TimeText:        nativeEventTimeText(event, now),
 		TimePrimary:     nativeEventTimePrimary(event, now),
 		TimeSecondary:   nativeEventTimeSecondary(event),
-		Metadata:        nativeEventMetadata(event),
+		Metadata:        nativeEventMetadata(event, now),
 		Location:        event.Location,
 		Organizer:       event.Organizer,
 		Source:          event.Source,
@@ -154,13 +180,14 @@ func nativeEvent(event calendar.Event, now time.Time) macos.Event {
 		MeetingPasscode: event.Meeting.Passcode,
 		MeetingDialIn:   event.Meeting.DialIn,
 		MeetingPhoneID:  event.Meeting.PhoneConferenceID,
-		AllDay:          event.AllDay,
+		AllDay:          allDay,
+		Ongoing:         !allDay && event.IsOngoing(now),
 		Stale:           event.Stale,
 	}
 }
 
 func nativeEventSection(event calendar.Event, now time.Time) string {
-	if event.AllDay {
+	if isNativeAllDay(event) {
 		return "Today"
 	}
 	return nativeDayLabel(event.Start, now)
@@ -168,10 +195,19 @@ func nativeEventSection(event calendar.Event, now time.Time) string {
 
 func nativeEventTimeText(event calendar.Event, now time.Time) string {
 	if event.AllDay {
+		if r := nativeAllDayDateRange(event, now); r != "" && r != "Today" {
+			return fmt.Sprintf("All day (%s)", r)
+		}
 		return "All day"
 	}
 	start := event.Start.Local()
 	end := event.End.Local()
+	if event.Duration() >= 24*time.Hour {
+		return fmt.Sprintf("%s %s – %s %s",
+			nativeDayLabel(start, now), start.Format("3:04 PM"),
+			nativeDayLabel(end, now), end.Format("3:04 PM"),
+		)
+	}
 	day := nativeDayLabel(start, now)
 	if event.IsOngoing(now) {
 		return fmt.Sprintf("Now until %s", end.Format("3:04 PM"))
@@ -180,7 +216,7 @@ func nativeEventTimeText(event calendar.Event, now time.Time) string {
 }
 
 func nativeEventTimePrimary(event calendar.Event, now time.Time) string {
-	if event.AllDay {
+	if isNativeAllDay(event) {
 		return "All"
 	}
 	if event.IsOngoing(now) {
@@ -190,18 +226,30 @@ func nativeEventTimePrimary(event calendar.Event, now time.Time) string {
 }
 
 func nativeEventTimeSecondary(event calendar.Event) string {
-	if event.AllDay {
+	if isNativeAllDay(event) {
 		return "Day"
 	}
 	return compactNativeTime(event.End.Local())
 }
 
 func compactNativeTime(t time.Time) string {
-	return t.Format("3:04p")
+	return t.Format("3:04pm")
 }
 
-func nativeEventMetadata(event calendar.Event) string {
-	parts := make([]string, 0, 2)
+func nativeEventMetadata(event calendar.Event, now time.Time) string {
+	parts := make([]string, 0, 3)
+	if event.AllDay {
+		if dateRange := nativeAllDayDateRange(event, now); dateRange != "" {
+			parts = append(parts, dateRange)
+		}
+	} else if event.Duration() >= 24*time.Hour {
+		start := event.Start.Local()
+		end := event.End.Local()
+		parts = append(parts, fmt.Sprintf("%s %s – %s %s",
+			nativeDayLabel(start, now), start.Format("3:04 PM"),
+			nativeDayLabel(end, now), end.Format("3:04 PM"),
+		))
+	}
 	if event.Source != "" {
 		parts = append(parts, event.Source)
 	}
@@ -212,6 +260,39 @@ func nativeEventMetadata(event calendar.Event) string {
 		return ""
 	}
 	return strings.Join(parts, " · ")
+}
+
+func nativeAllDayDateRange(event calendar.Event, now time.Time) string {
+	localStart := event.Start.Local()
+	localEnd := event.End.Local()
+	localNow := now.Local()
+
+	startDay := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 0, 0, 0, 0, time.Local)
+	endDay := time.Date(localEnd.Year(), localEnd.Month(), localEnd.Day(), 0, 0, 0, 0, time.Local).Add(-24 * time.Hour)
+	today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.Local)
+
+	if !endDay.After(startDay) {
+		if startDay.Equal(today) {
+			return "Today"
+		}
+		return startDay.Format("Jan 2")
+	}
+
+	startStr := startDay.Format("Jan 2")
+	endStr := endDay.Format("Jan 2")
+	if startDay.Equal(today) {
+		startStr = "Today"
+	} else if startDay.Equal(today.Add(-24 * time.Hour)) {
+		startStr = "Yesterday"
+	} else if startDay.Equal(today.Add(24 * time.Hour)) {
+		startStr = "Tomorrow"
+	}
+	if endDay.Equal(today) {
+		endStr = "Today"
+	} else if endDay.Equal(today.Add(24 * time.Hour)) {
+		endStr = "Tomorrow"
+	}
+	return fmt.Sprintf("%s – %s", startStr, endStr)
 }
 
 func nativeDayLabel(t time.Time, now time.Time) string {

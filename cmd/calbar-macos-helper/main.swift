@@ -14,7 +14,7 @@ struct Command: Decodable {
 	let errors: [String]?
 }
 
-struct CalendarEvent: Codable, Identifiable {
+struct CalendarEvent: Codable, Identifiable, Equatable {
 	let uid: String
 	let summary: String
 	let description: String?
@@ -33,6 +33,7 @@ struct CalendarEvent: Codable, Identifiable {
 	let meetingDialIn: String?
 	let meetingPhoneID: String?
 	let allDay: Bool?
+	let ongoing: Bool?
 	let stale: Bool?
 
 	var id: String { uid }
@@ -50,6 +51,13 @@ struct HelperEvent: Encodable {
 	}
 }
 
+enum PopoverRoute: Equatable {
+	case list
+	case details(CalendarEvent)
+	case hidden
+	case syncErrors
+}
+
 final class CalendarModel: ObservableObject {
 	@Published var events: [CalendarEvent] = []
 	@Published var loading = false
@@ -57,9 +65,9 @@ final class CalendarModel: ObservableObject {
 	@Published var errors: [String] = []
 	@Published var searchText = ""
 	@Published var searchFocusRequest = 0
-	@Published var selectedEvent: CalendarEvent?
+	@Published var route: PopoverRoute = .list
 	@Published var hiddenEvents: [CalendarEvent] = []
-	@Published var showingHiddenEvents = false
+	@Published var copiedConfigPath = false
 
 	var onOpenURL: ((String) -> Void)?
 	var onSync: (() -> Void)?
@@ -70,15 +78,15 @@ final class CalendarModel: ObservableObject {
 
 	var statusText: String {
 		if loading {
-			return "Syncing calendars..."
-		}
-		if !errors.isEmpty {
-			return errors.joined(separator: "  ")
+			return "Syncing…"
 		}
 		if stale {
-			return "Calendar data may be stale"
+			return "May be stale"
 		}
-		return "Upcoming events"
+		if events.isEmpty {
+			return "No upcoming events"
+		}
+		return events.count == 1 ? "1 upcoming" : "\(events.count) upcoming"
 	}
 
 	var filteredEvents: [CalendarEvent] {
@@ -87,7 +95,7 @@ final class CalendarModel: ObservableObject {
 		return events.filter { event in
 			event.summary.lowercased().contains(query)
 				|| (event.description ?? "").lowercased().contains(query)
-				|| (event.location ?? "").lowercased().contains(query)
+				|| (event.cleanLocation ?? "").lowercased().contains(query)
 				|| (event.organizer ?? "").lowercased().contains(query)
 				|| (event.source ?? "").lowercased().contains(query)
 		}
@@ -99,36 +107,40 @@ final class CalendarModel: ObservableObject {
 
 	func updateEvents(_ events: [CalendarEvent]) {
 		self.events = events
-		if let selectedEvent {
-			self.selectedEvent = events.first { $0.id == selectedEvent.id }
+		if case .details(let selected) = route {
+			if let updated = events.first(where: { $0.id == selected.id }) {
+				route = .details(updated)
+			} else {
+				route = .list
+			}
 		}
 	}
 
 	func updateHiddenEvents(_ events: [CalendarEvent]) {
 		hiddenEvents = events
+		if route == .hidden && events.isEmpty {
+			route = .list
+		}
 	}
 
 	func showDetails(_ event: CalendarEvent) {
-		showingHiddenEvents = false
-		selectedEvent = event
-	}
-
-	func hideDetails() {
-		selectedEvent = nil
+		route = .details(event)
 	}
 
 	func showHiddenEvents() {
-		selectedEvent = nil
-		showingHiddenEvents = true
+		route = .hidden
 	}
 
-	func hideHiddenEvents() {
-		showingHiddenEvents = false
+	func showSyncErrors() {
+		route = .syncErrors
+	}
+
+	func popToList() {
+		route = .list
 	}
 
 	func resetNavigation() {
-		selectedEvent = nil
-		showingHiddenEvents = false
+		route = .list
 	}
 
 	func updateLoading(_ loading: Bool) {
@@ -141,6 +153,17 @@ final class CalendarModel: ObservableObject {
 
 	func updateErrors(_ errors: [String]) {
 		self.errors = errors
+		if route == .syncErrors && errors.isEmpty {
+			route = .list
+		}
+	}
+
+	func triggerCopyConfigPath() {
+		onCopyConfigPath?()
+		copiedConfigPath = true
+		DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+			self?.copiedConfigPath = false
+		}
 	}
 }
 
@@ -148,6 +171,121 @@ private struct EventGroup: Identifiable {
 	let id: String
 	let title: String
 	var events: [CalendarEvent]
+}
+
+private struct SubtleButton: View {
+	let title: String
+	let systemImage: String
+	var role: ButtonRole? = nil
+	var tint: Color? = nil
+	let action: () -> Void
+
+	@State private var isHovered = false
+
+	private var foreground: Color {
+		if let tint { return tint }
+		if role == .destructive { return .red }
+		return isHovered ? .primary : .secondary
+	}
+
+	var body: some View {
+		Button(action: action) {
+			Label(title, systemImage: systemImage)
+				.font(.callout.weight(.medium))
+				.foregroundStyle(foreground)
+				.padding(.horizontal, 8)
+				.padding(.vertical, 5)
+				.background(
+					RoundedRectangle(cornerRadius: 8, style: .continuous)
+						.fill(Color.primary.opacity(isHovered ? 0.08 : 0))
+				)
+				.contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+		}
+		.buttonStyle(.plain)
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
+			}
+		}
+	}
+}
+
+private struct SubtleIconButton: View {
+	let systemImage: String
+	let helpText: String
+	var isLoading = false
+	let action: () -> Void
+
+	@State private var isHovered = false
+
+	var body: some View {
+		Button(action: action) {
+			Group {
+				if isLoading {
+					ProgressView()
+						.controlSize(.small)
+				} else {
+					Image(systemName: systemImage)
+						.font(.system(size: 13, weight: .semibold))
+						.foregroundStyle(isHovered ? .primary : .secondary)
+				}
+			}
+			.frame(width: 28, height: 28)
+			.background(
+				Circle()
+					.fill(Color.primary.opacity(isHovered ? 0.09 : 0))
+			)
+			.contentShape(Circle())
+		}
+		.buttonStyle(.plain)
+		.help(helpText)
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
+			}
+		}
+	}
+}
+
+private struct JoinPillButton: View {
+	let title: String
+	let prominent: Bool
+	let action: () -> Void
+
+	@State private var isHovered = false
+
+	var body: some View {
+		Button(action: action) {
+			Text(title)
+				.font(.caption.weight(.semibold))
+				.foregroundStyle(prominent ? Color.white : Color.accentColor)
+				.padding(.horizontal, 11)
+				.padding(.vertical, 4)
+				.background(
+					Capsule()
+						.fill(
+							prominent
+								? Color.accentColor.opacity(isHovered ? 1.0 : 0.9)
+								: Color.accentColor.opacity(isHovered ? 0.18 : 0.11)
+						)
+				)
+				.contentShape(Capsule())
+		}
+		.buttonStyle(.plain)
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
+			}
+		}
+	}
+}
+
+private struct Hairline: View {
+	var body: some View {
+		Rectangle()
+			.fill(Color.primary.opacity(0.08))
+			.frame(height: 0.5)
+	}
 }
 
 private struct CalendarPopoverView: View {
@@ -164,12 +302,8 @@ private struct CalendarPopoverView: View {
 	}
 
 	private var timedGroups: [EventGroup] {
-		grouped(timedEvents)
-	}
-
-	private func grouped(_ events: [CalendarEvent]) -> [EventGroup] {
 		var result: [EventGroup] = []
-		for event in events {
+		for event in timedEvents {
 			let title = event.sectionTitle
 			if let last = result.indices.last, result[last].title == title {
 				result[last].events.append(event)
@@ -181,176 +315,243 @@ private struct CalendarPopoverView: View {
 	}
 
 	var body: some View {
-		VStack(spacing: 0) {
-			ZStack {
-				if let event = model.selectedEvent {
-					EventDetailView(
-						event: event,
-						onBack: { model.hideDetails() },
-						onOpenURL: { model.onOpenURL?($0) },
-						onHide: { uid in
-							model.onHide?(uid)
-							model.hideDetails()
-						}
-					)
-					.transition(.move(edge: .trailing).combined(with: .opacity))
-				} else if model.showingHiddenEvents {
-					HiddenEventsView(
-						events: model.hiddenEvents,
-						onBack: { model.hideHiddenEvents() },
-						onUnhide: { uid in
-							model.onUnhide?(uid)
-							model.hideHiddenEvents()
-						}
-					)
-					.transition(.move(edge: .trailing).combined(with: .opacity))
-				} else {
-					listView
-						.transition(.move(edge: .leading).combined(with: .opacity))
-				}
+		ZStack {
+			switch model.route {
+			case .list:
+				listView
+					.transition(.move(edge: .leading).combined(with: .opacity))
+			case .details(let event):
+				EventDetailView(
+					event: event,
+					onBack: { model.popToList() },
+					onOpenURL: { model.onOpenURL?($0) },
+					onHide: { uid in
+						model.onHide?(uid)
+						model.popToList()
+					}
+				)
+				.transition(.move(edge: .trailing).combined(with: .opacity))
+			case .hidden:
+				HiddenEventsView(
+					events: model.hiddenEvents,
+					onBack: { model.popToList() },
+					onUnhide: { uid in
+						model.onUnhide?(uid)
+					}
+				)
+				.transition(.move(edge: .trailing).combined(with: .opacity))
+			case .syncErrors:
+				SyncErrorsView(
+					errors: model.errors,
+					loading: model.loading,
+					onBack: { model.popToList() },
+					onRetrySync: { model.onSync?() }
+				)
+				.transition(.move(edge: .trailing).combined(with: .opacity))
 			}
-			.frame(maxWidth: .infinity, maxHeight: .infinity)
-			Divider()
-			footer
 		}
-		.animation(.easeInOut(duration: 0.18), value: model.selectedEvent?.id)
-		.animation(.easeInOut(duration: 0.18), value: model.showingHiddenEvents)
-		.frame(width: 420, height: 560)
+		.animation(.easeInOut(duration: 0.2), value: model.route)
+		.frame(width: 400, height: 560)
 	}
 
 	private var listView: some View {
 		VStack(spacing: 0) {
 			header
-			Divider()
-			SearchField(text: $model.searchText, focusRequest: $model.searchFocusRequest)
-				.frame(height: 28)
-				.padding(.horizontal, 12)
-				.padding(.vertical, 10)
-			Divider()
-			content
+			searchBar
+				.padding(.horizontal, 14)
+				.padding(.bottom, 10)
+			Hairline()
+			timedContent
+				.frame(maxWidth: .infinity, maxHeight: .infinity)
+			if !allDayEvents.isEmpty {
+				Hairline()
+				allDaySection
+			}
+			Hairline()
+			footer
 		}
 	}
 
 	private var header: some View {
-		HStack(spacing: 10) {
-			Image(systemName: "calendar")
-				.font(.title3)
-				.symbolRenderingMode(.hierarchical)
-				.accessibilityHidden(true)
-			VStack(alignment: .leading, spacing: 2) {
+		HStack(spacing: 8) {
+			VStack(alignment: .leading, spacing: 1) {
 				Text("CalBar")
 					.font(.headline)
 				Text(model.statusText)
 					.font(.caption)
-					.foregroundStyle(model.errors.isEmpty ? Color.secondary : Color.red)
+					.foregroundStyle(model.stale ? Color.orange : Color.secondary)
 					.lineLimit(1)
 			}
-			Spacer(minLength: 12)
-			if model.loading {
-				ProgressView()
-					.controlSize(.small)
+
+			Spacer(minLength: 8)
+
+			if !model.errors.isEmpty {
+				Button {
+					model.showSyncErrors()
+				} label: {
+					HStack(spacing: 4) {
+						Image(systemName: "exclamationmark.triangle.fill")
+							.font(.caption2.weight(.semibold))
+						Text(model.errors.count == 1 ? "1 Error" : "\(model.errors.count) Errors")
+							.font(.caption.weight(.semibold))
+					}
+					.foregroundStyle(.red)
+					.padding(.horizontal, 9)
+					.padding(.vertical, 4)
+					.background(Capsule().fill(Color.red.opacity(0.14)))
+				}
+				.buttonStyle(.plain)
+				.help("View sync errors")
 			}
-			Button {
+
+			SubtleIconButton(
+				systemImage: "arrow.clockwise",
+				helpText: "Sync calendars (⌘R)",
+				isLoading: model.loading
+			) {
 				model.onSync?()
-			} label: {
-				Label("Sync", systemImage: "arrow.clockwise")
-					.labelStyle(.iconOnly)
 			}
-			.buttonStyle(.borderless)
-			.help("Sync calendars")
 			.keyboardShortcut("r", modifiers: .command)
 		}
-		.padding(.horizontal, 12)
-		.padding(.vertical, 10)
+		.padding(.horizontal, 16)
+		.padding(.top, 14)
+		.padding(.bottom, 10)
 	}
 
-	@ViewBuilder
-	private var content: some View {
-		VStack(spacing: 0) {
-			timedContent
-				.frame(maxWidth: .infinity, maxHeight: .infinity)
-			if !allDayEvents.isEmpty {
-				Divider()
-				AllDaySection(
-					events: allDayEvents,
-					onOpenURL: { model.onOpenURL?($0) },
-					onHide: { model.onHide?($0) },
-					onShowDetails: { model.showDetails($0) }
-				)
+	private var searchBar: some View {
+		HStack(spacing: 7) {
+			Image(systemName: "magnifyingglass")
+				.font(.system(size: 12, weight: .medium))
+				.foregroundStyle(.secondary)
+			BorderlessSearchField(text: $model.searchText, focusRequest: $model.searchFocusRequest)
+				.frame(height: 18)
+			if !model.searchText.isEmpty {
+				Button {
+					model.searchText = ""
+				} label: {
+					Image(systemName: "xmark.circle.fill")
+						.font(.system(size: 12))
+						.foregroundStyle(.secondary)
+				}
+				.buttonStyle(.plain)
+				.help("Clear search")
 			}
 		}
+		.padding(.horizontal, 10)
+		.padding(.vertical, 6)
+		.background(
+			RoundedRectangle(cornerRadius: 10, style: .continuous)
+				.fill(Color.primary.opacity(0.06))
+		)
 	}
 
 	@ViewBuilder
 	private var timedContent: some View {
 		if timedGroups.isEmpty && allDayEvents.isEmpty {
+			let searching = !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 			ContentUnavailableView(
-				model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No Upcoming Events" : "No Matching Events",
-				systemImage: "calendar",
-				description: Text(model.searchText.isEmpty ? "CalBar will show synced calendar events here." : "Try a different event, location, or calendar name.")
+				searching ? "No Matching Events" : "No Upcoming Events",
+				systemImage: searching ? "magnifyingglass" : "calendar",
+				description: Text(searching ? "Try a different event, location, or calendar name." : "Synced calendar events will appear here.")
 			)
 		} else if timedGroups.isEmpty {
 			ContentUnavailableView(
 				"No Timed Events",
-				systemImage: "weather.clear",
+				systemImage: "sun.max",
 				description: Text("All-day events are shown below.")
 			)
 		} else {
 			ScrollView {
 				LazyVStack(alignment: .leading, spacing: 0) {
 					ForEach(timedGroups) { group in
-						Section {
-							ForEach(group.events) { event in
-								EventRow(
-									event: event,
-									onOpenURL: { model.onOpenURL?($0) },
-									onHide: { model.onHide?($0) },
-									onShowDetails: { model.showDetails(event) }
-								)
+						sectionHeader(group.title)
+						ForEach(Array(group.events.enumerated()), id: \.element.id) { index, event in
+							EventRow(
+								event: event,
+								onOpenURL: { model.onOpenURL?($0) },
+								onHide: { model.onHide?($0) },
+								onShowDetails: { model.showDetails(event) }
+							)
+							if index < group.events.count - 1 {
+								Hairline().padding(.leading, 86).padding(.trailing, 16)
 							}
-						} header: {
-							Text(group.title.uppercased())
-								.font(.caption.weight(.semibold))
-								.foregroundStyle(.secondary)
-								.frame(maxWidth: .infinity, alignment: .leading)
-								.padding(.horizontal, 16)
-								.padding(.top, 12)
-								.padding(.bottom, 4)
 						}
 					}
 				}
-				.padding(.bottom, 8)
+				.padding(.vertical, 6)
 			}
+			.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
 		}
 	}
 
-	private var footer: some View {
-		HStack(spacing: 12) {
-			if !model.hiddenEvents.isEmpty {
-				Button {
-					model.showHiddenEvents()
-				} label: {
-					Label("\(model.hiddenEvents.count) hidden", systemImage: "eye.slash")
+	private var allDaySection: some View {
+		VStack(alignment: .leading, spacing: 0) {
+			Text("ALL DAY")
+				.font(.caption2.weight(.semibold))
+				.foregroundStyle(.secondary)
+				.tracking(0.5)
+				.padding(.horizontal, 16)
+				.padding(.top, 8)
+				.padding(.bottom, 4)
+
+			ScrollView {
+				LazyVStack(alignment: .leading, spacing: 0) {
+					ForEach(Array(allDayEvents.enumerated()), id: \.element.id) { index, event in
+						AllDayRow(
+							event: event,
+							onOpenURL: { model.onOpenURL?($0) },
+							onHide: { model.onHide?(event.uid) },
+							onShowDetails: { model.showDetails(event) }
+						)
+						if index < allDayEvents.count - 1 {
+							Hairline().padding(.horizontal, 16)
+						}
+					}
 				}
-				.buttonStyle(.borderless)
+				.padding(.bottom, 6)
 			}
-			Button {
-				model.onCopyConfigPath?()
-			} label: {
-				Label("Copy Config Path", systemImage: "doc.on.doc")
-			}
-			.buttonStyle(.borderless)
-			Spacer()
-			Button {
-				model.onQuit?()
-			} label: {
-				Label("Quit", systemImage: "power")
-			}
-			.buttonStyle(.borderless)
+			.frame(maxHeight: min(CGFloat(allDayEvents.count) * 44 + 8, 140))
 		}
-		.controlSize(.small)
-		.padding(.horizontal, 12)
-		.padding(.vertical, 8)
+		.background(Color.primary.opacity(0.03))
+	}
+
+	private func sectionHeader(_ title: String) -> some View {
+		Text(title.uppercased())
+			.font(.caption2.weight(.semibold))
+			.foregroundStyle(.secondary)
+			.tracking(0.5)
+			.padding(.horizontal, 16)
+			.padding(.top, 12)
+			.padding(.bottom, 4)
+	}
+
+	private var footer: some View {
+		HStack(spacing: 4) {
+			if !model.hiddenEvents.isEmpty {
+				SubtleButton(
+					title: "\(model.hiddenEvents.count) hidden",
+					systemImage: "eye.slash"
+				) {
+					model.showHiddenEvents()
+				}
+			}
+
+			SubtleButton(
+				title: model.copiedConfigPath ? "Copied" : "Copy Config Path",
+				systemImage: model.copiedConfigPath ? "checkmark" : "doc.on.doc",
+				tint: model.copiedConfigPath ? Color.accentColor : nil
+			) {
+				model.triggerCopyConfigPath()
+			}
+
+			Spacer()
+
+			SubtleButton(title: "Quit", systemImage: "power") {
+				model.onQuit?()
+			}
+		}
+		.padding(.horizontal, 8)
+		.padding(.vertical, 6)
 	}
 }
 
@@ -360,33 +561,62 @@ private struct EventRow: View {
 	let onHide: (String) -> Void
 	let onShowDetails: () -> Void
 
+	@State private var isHovered = false
+
+	private var isOngoing: Bool {
+		event.ongoing == true || event.timePrimary == "Now"
+	}
+
+	private var isStale: Bool {
+		event.stale == true
+	}
+
+	private var accentBarColor: Color {
+		if isStale { return .red }
+		if isOngoing { return .accentColor }
+		return .secondary.opacity(0.35)
+	}
+
+	private var rowBackground: Color {
+		if isStale {
+			return Color.red.opacity(isHovered ? 0.13 : 0.06)
+		}
+		if isOngoing {
+			return Color.accentColor.opacity(isHovered ? 0.16 : 0.09)
+		}
+		return Color.primary.opacity(isHovered ? 0.075 : 0)
+	}
+
 	var body: some View {
-		HStack(alignment: .top, spacing: 12) {
+		HStack(alignment: .center, spacing: 10) {
 			Button(action: onShowDetails) {
 				rowContent
 					.frame(maxWidth: .infinity, alignment: .leading)
 			}
 			.buttonStyle(.plain)
+
 			if let meetingURL = event.meetingURL, !meetingURL.isEmpty {
-				Button {
+				JoinPillButton(title: "Join", prominent: isOngoing) {
 					onOpenURL(meetingURL)
-				} label: {
-					Text("Join")
 				}
-				.buttonStyle(.bordered)
-				.controlSize(.small)
-			} else {
+			} else if isHovered {
 				Image(systemName: "chevron.right")
-					.font(.caption.weight(.semibold))
+					.font(.caption2.weight(.semibold))
 					.foregroundStyle(.tertiary)
-					.padding(.top, 3)
 			}
 		}
-		.padding(.horizontal, 16)
-		.padding(.vertical, 10)
-		.background(Color.primary.opacity(0.0001))
-		.overlay(alignment: .bottom) {
-			Divider().padding(.leading, 90)
+		.padding(.horizontal, 10)
+		.padding(.vertical, 8)
+		.background(
+			RoundedRectangle(cornerRadius: 10, style: .continuous)
+				.fill(rowBackground)
+		)
+		.padding(.horizontal, 6)
+		.contentShape(Rectangle())
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
+			}
 		}
 		.onRightClick { onHide(event.uid) }
 		.accessibilityElement(children: .combine)
@@ -394,31 +624,42 @@ private struct EventRow: View {
 	}
 
 	private var rowContent: some View {
-		HStack(alignment: .top, spacing: 12) {
-			TimeColumn(event: event)
-				.frame(width: 62, alignment: .trailing)
-			VStack(alignment: .leading, spacing: 4) {
-				HStack(alignment: .firstTextBaseline, spacing: 6) {
+		HStack(alignment: .top, spacing: 10) {
+			TimeColumn(event: event, isOngoing: isOngoing)
+				.frame(width: 60, alignment: .trailing)
+
+			RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+				.fill(accentBarColor)
+				.frame(width: 2.5)
+				.padding(.vertical, 2)
+
+			VStack(alignment: .leading, spacing: 2) {
+				HStack(alignment: .firstTextBaseline, spacing: 5) {
+					if isOngoing {
+						Circle()
+							.fill(Color.accentColor)
+							.frame(width: 6, height: 6)
+							.offset(y: -1)
+					}
 					Text(event.summary)
 						.font(.body.weight(.medium))
-						.foregroundStyle(event.stale == true ? Color.red : Color.primary)
+						.foregroundStyle(isStale ? Color.red : Color.primary)
 						.lineLimit(2)
-					if event.stale == true {
+					if isStale {
 						Image(systemName: "exclamationmark.triangle.fill")
+							.font(.caption)
 							.foregroundStyle(Color.red)
 							.help("Stale event")
 					}
 				}
-				Text(event.timeText)
-					.font(.caption)
-					.foregroundStyle(.secondary)
-					.lineLimit(1)
-				if let location = event.location, !location.isEmpty {
+
+				if let location = event.cleanLocation, !location.isEmpty {
 					Label(location, systemImage: "mappin.and.ellipse")
 						.font(.caption)
 						.foregroundStyle(.secondary)
 						.lineLimit(1)
 				}
+
 				if let source = event.source, !source.isEmpty {
 					Text(source)
 						.font(.caption2)
@@ -426,44 +667,17 @@ private struct EventRow: View {
 						.lineLimit(1)
 				}
 			}
-			Spacer(minLength: 6)
+
+			Spacer(minLength: 4)
 		}
 	}
 
 	private var accessibilityLabel: Text {
 		var parts = [event.summary, event.timeText]
-		if let location = event.location, !location.isEmpty {
+		if let location = event.cleanLocation, !location.isEmpty {
 			parts.append(location)
 		}
 		return Text(parts.joined(separator: ", "))
-	}
-}
-
-private struct AllDaySection: View {
-	let events: [CalendarEvent]
-	let onOpenURL: (String) -> Void
-	let onHide: (String) -> Void
-	let onShowDetails: (CalendarEvent) -> Void
-
-	var body: some View {
-		VStack(alignment: .leading, spacing: 0) {
-			Text("ALL DAY")
-				.font(.caption2.weight(.semibold))
-				.foregroundStyle(.secondary)
-				.padding(.horizontal, 16)
-				.padding(.top, 8)
-				.padding(.bottom, 4)
-			ForEach(events) { event in
-				AllDayRow(
-					event: event,
-					onOpenURL: onOpenURL,
-					onHide: { onHide(event.uid) },
-					onShowDetails: { onShowDetails(event) }
-				)
-			}
-		}
-		.frame(maxWidth: .infinity, alignment: .leading)
-		.background(Color.primary.opacity(0.025))
 	}
 }
 
@@ -473,39 +687,56 @@ private struct AllDayRow: View {
 	let onHide: () -> Void
 	let onShowDetails: () -> Void
 
+	@State private var isHovered = false
+
 	var body: some View {
-		HStack(alignment: .firstTextBaseline, spacing: 8) {
+		HStack(alignment: .center, spacing: 8) {
 			Button(action: onShowDetails) {
-				VStack(alignment: .leading, spacing: 2) {
-					Text(event.summary)
-						.font(.callout)
-						.foregroundStyle(event.stale == true ? Color.red : Color.primary)
-						.lineLimit(1)
-					if let metadata = allDayMetadata, !metadata.isEmpty {
-						Text(metadata)
-							.font(.caption2)
-							.foregroundStyle(.secondary)
+				HStack(spacing: 10) {
+					Image(systemName: "sun.max")
+						.font(.caption)
+						.foregroundStyle(.secondary)
+						.frame(width: 14)
+
+					VStack(alignment: .leading, spacing: 1) {
+						Text(event.summary)
+							.font(.callout.weight(.medium))
+							.foregroundStyle(event.stale == true ? Color.red : Color.primary)
 							.lineLimit(1)
+						if let metadata = allDayMetadata, !metadata.isEmpty {
+							Text(metadata)
+								.font(.caption2)
+								.foregroundStyle(.secondary)
+								.lineLimit(1)
+						}
 					}
+					.frame(maxWidth: .infinity, alignment: .leading)
 				}
-				.frame(maxWidth: .infinity, alignment: .leading)
 			}
 			.buttonStyle(.plain)
+
 			if let meetingURL = event.meetingURL, !meetingURL.isEmpty {
-				Button {
+				JoinPillButton(title: "Join", prominent: false) {
 					onOpenURL(meetingURL)
-				} label: {
-					Text("Join")
 				}
-				.buttonStyle(.bordered)
-				.controlSize(.small)
+			} else if isHovered {
+				Image(systemName: "chevron.right")
+					.font(.caption2.weight(.semibold))
+					.foregroundStyle(.tertiary)
 			}
 		}
-		.padding(.horizontal, 16)
+		.padding(.horizontal, 10)
 		.padding(.vertical, 7)
-		.background(Color.primary.opacity(0.0001))
-		.overlay(alignment: .bottom) {
-			Divider().padding(.leading, 16)
+		.background(
+			RoundedRectangle(cornerRadius: 10, style: .continuous)
+				.fill(Color.primary.opacity(isHovered ? 0.075 : 0))
+		)
+		.padding(.horizontal, 6)
+		.contentShape(Rectangle())
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
+			}
 		}
 		.onRightClick(perform: onHide)
 		.accessibilityElement(children: .combine)
@@ -518,6 +749,22 @@ private struct AllDayRow: View {
 	}
 }
 
+private struct NavigationHeader: View {
+	let title: String
+	let onBack: () -> Void
+
+	var body: some View {
+		HStack(spacing: 6) {
+			SubtleIconButton(systemImage: "chevron.left", helpText: "Back (Esc)", action: onBack)
+			Text(title)
+				.font(.headline)
+			Spacer()
+		}
+		.padding(.horizontal, 10)
+		.padding(.vertical, 10)
+	}
+}
+
 private struct HiddenEventsView: View {
 	let events: [CalendarEvent]
 	let onBack: () -> Void
@@ -525,44 +772,34 @@ private struct HiddenEventsView: View {
 
 	var body: some View {
 		VStack(spacing: 0) {
-			header
-			Divider()
+			NavigationHeader(title: "Hidden Events", onBack: onBack)
+			Hairline()
 			if events.isEmpty {
 				ContentUnavailableView("No Hidden Events", systemImage: "eye.slash")
 					.frame(maxWidth: .infinity, maxHeight: .infinity)
 			} else {
 				ScrollView {
 					LazyVStack(alignment: .leading, spacing: 0) {
-						Text("Click an event to unhide it")
+						Text("Select an event to restore it to your calendar list.")
 							.font(.caption)
 							.foregroundStyle(.secondary)
 							.padding(.horizontal, 16)
 							.padding(.vertical, 10)
-						ForEach(events) { event in
+
+						ForEach(Array(events.enumerated()), id: \.element.id) { index, event in
 							HiddenEventRow(event: event) {
 								onUnhide(event.uid)
 							}
+							if index < events.count - 1 {
+								Hairline().padding(.horizontal, 16)
+							}
 						}
 					}
+					.padding(.bottom, 8)
 				}
+				.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
 			}
 		}
-	}
-
-	private var header: some View {
-		HStack(spacing: 8) {
-			Button(action: onBack) {
-				Label("Back", systemImage: "chevron.left")
-					.labelStyle(.iconOnly)
-			}
-			.buttonStyle(.borderless)
-			.help("Back")
-			Text("Hidden Events")
-				.font(.headline)
-			Spacer()
-		}
-		.padding(.horizontal, 12)
-		.padding(.vertical, 10)
 	}
 }
 
@@ -570,49 +807,137 @@ private struct HiddenEventRow: View {
 	let event: CalendarEvent
 	let onUnhide: () -> Void
 
+	@State private var isHovered = false
+
 	var body: some View {
-		Button(action: onUnhide) {
-			HStack(alignment: .center, spacing: 10) {
-				VStack(alignment: .leading, spacing: 3) {
-					Text(event.summary)
-						.font(.body)
-						.foregroundStyle(event.stale == true ? Color.red : Color.primary)
-						.lineLimit(2)
-					Text(event.timeText)
-						.font(.caption)
-						.foregroundStyle(.secondary)
-						.lineLimit(1)
-				}
-				Spacer(minLength: 8)
-				Image(systemName: "eye")
+		HStack(alignment: .center, spacing: 10) {
+			VStack(alignment: .leading, spacing: 2) {
+				Text(event.summary)
+					.font(.body.weight(.medium))
+					.foregroundStyle(event.stale == true ? Color.red : Color.primary)
+					.lineLimit(2)
+				Text(event.timeText)
+					.font(.caption)
 					.foregroundStyle(.secondary)
+					.lineLimit(1)
 			}
-			.frame(maxWidth: .infinity, alignment: .leading)
-			.padding(.horizontal, 16)
-			.padding(.vertical, 10)
-			.background(Color.primary.opacity(0.0001))
-			.overlay(alignment: .bottom) {
-				Divider().padding(.leading, 16)
+			Spacer(minLength: 8)
+			SubtleButton(title: "Unhide", systemImage: "eye", action: onUnhide)
+		}
+		.padding(.horizontal, 10)
+		.padding(.vertical, 8)
+		.background(
+			RoundedRectangle(cornerRadius: 10, style: .continuous)
+				.fill(Color.primary.opacity(isHovered ? 0.075 : 0))
+		)
+		.padding(.horizontal, 6)
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
 			}
 		}
-		.buttonStyle(.plain)
+	}
+}
+
+private struct SyncErrorsView: View {
+	let errors: [String]
+	let loading: Bool
+	let onBack: () -> Void
+	let onRetrySync: () -> Void
+
+	var body: some View {
+		VStack(spacing: 0) {
+			NavigationHeader(title: "Sync Errors", onBack: onBack)
+			Hairline()
+			ScrollView {
+				LazyVStack(alignment: .leading, spacing: 10) {
+					ForEach(Array(errors.enumerated()), id: \.offset) { _, message in
+						HStack(alignment: .top, spacing: 10) {
+							Image(systemName: "exclamationmark.triangle.fill")
+								.foregroundStyle(.red)
+								.padding(.top, 2)
+							Text(message)
+								.font(.callout)
+								.textSelection(.enabled)
+								.fixedSize(horizontal: false, vertical: true)
+						}
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.padding(12)
+						.background(
+							RoundedRectangle(cornerRadius: 10, style: .continuous)
+								.fill(Color.red.opacity(0.08))
+						)
+					}
+				}
+				.padding(14)
+			}
+			.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+			Hairline()
+			HStack {
+				Spacer()
+				SubtleButton(
+					title: loading ? "Syncing…" : "Retry Sync",
+					systemImage: "arrow.clockwise",
+					tint: Color.accentColor,
+					action: onRetrySync
+				)
+				.disabled(loading)
+				Spacer()
+			}
+			.padding(.vertical, 6)
+		}
 	}
 }
 
 private struct DetailLine: View {
 	let systemImage: String
+	let label: String?
 	let value: String
+	let copyableValue: String?
+
+	@State private var copied = false
+
+	init(systemImage: String, label: String? = nil, value: String, copyableValue: String? = nil) {
+		self.systemImage = systemImage
+		self.label = label
+		self.value = value
+		self.copyableValue = copyableValue
+	}
 
 	var body: some View {
 		HStack(alignment: .firstTextBaseline, spacing: 10) {
 			Image(systemName: systemImage)
-				.frame(width: 18)
+				.frame(width: 16)
 				.foregroundStyle(Color.secondary)
-			Text(value)
-				.font(.callout)
-				.foregroundStyle(.primary)
-				.textSelection(.enabled)
-				.fixedSize(horizontal: false, vertical: true)
+			VStack(alignment: .leading, spacing: 1) {
+				if let label {
+					Text(label)
+						.font(.caption2)
+						.foregroundStyle(.secondary)
+				}
+				Text(value)
+					.font(.callout)
+					.foregroundStyle(.primary)
+					.textSelection(.enabled)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+			Spacer(minLength: 6)
+			if let copyableValue {
+				Button {
+					NSPasteboard.general.clearContents()
+					NSPasteboard.general.setString(copyableValue, forType: .string)
+					copied = true
+					DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+						copied = false
+					}
+				} label: {
+					Image(systemName: copied ? "checkmark" : "doc.on.doc")
+						.font(.caption)
+						.foregroundStyle(copied ? Color.accentColor : Color.secondary)
+				}
+				.buttonStyle(.plain)
+				.help("Copy \(label ?? "value")")
+			}
 		}
 	}
 }
@@ -623,94 +948,104 @@ private struct EventDetailView: View {
 	let onOpenURL: (String) -> Void
 	let onHide: (String) -> Void
 
+	private var isOngoing: Bool {
+		event.ongoing == true || event.timePrimary == "Now"
+	}
+
 	var body: some View {
 		VStack(spacing: 0) {
-			detailHeader
-			Divider()
+			NavigationHeader(title: "Event Details", onBack: onBack)
+			Hairline()
 			ScrollView {
 				VStack(alignment: .leading, spacing: 14) {
-					Text(event.summary)
-						.font(.title3.weight(.semibold))
-						.foregroundStyle(event.stale == true ? Color.red : Color.primary)
-						.fixedSize(horizontal: false, vertical: true)
-					DetailLine(systemImage: "calendar", value: event.timeText)
-					if let location = event.location, !location.isEmpty {
-						DetailLine(systemImage: "mappin.and.ellipse", value: location)
+					VStack(alignment: .leading, spacing: 6) {
+						if isOngoing || event.stale == true {
+							HStack(spacing: 6) {
+								if isOngoing {
+									Label("In Progress", systemImage: "dot.radiowaves.left.and.right")
+										.font(.caption2.weight(.semibold))
+										.foregroundStyle(Color.accentColor)
+								}
+								if event.stale == true {
+									Label("Stale", systemImage: "exclamationmark.triangle.fill")
+										.font(.caption2.weight(.semibold))
+										.foregroundStyle(.red)
+								}
+							}
+						}
+
+						Text(event.summary)
+							.font(.title3.weight(.semibold))
+							.foregroundStyle(event.stale == true ? Color.red : Color.primary)
+							.textSelection(.enabled)
+							.fixedSize(horizontal: false, vertical: true)
+
+						Label(event.timeText, systemImage: "clock")
+							.font(.callout)
+							.foregroundStyle(.secondary)
 					}
-					if let service = event.meetingService, !service.isEmpty, service != event.location {
-						DetailLine(systemImage: "desktopcomputer", value: service)
+
+					Hairline()
+
+					VStack(alignment: .leading, spacing: 10) {
+						if let location = event.cleanLocation, !location.isEmpty {
+							DetailLine(systemImage: "mappin.and.ellipse", value: location)
+						}
+						if let service = event.meetingService, !service.isEmpty, service != event.cleanLocation {
+							DetailLine(systemImage: "video", value: service)
+						}
+						if let meetingID = event.meetingID, !meetingID.isEmpty {
+							DetailLine(systemImage: "number", label: "Meeting ID", value: meetingID, copyableValue: meetingID)
+						}
+						if let passcode = event.meetingPasscode, !passcode.isEmpty {
+							DetailLine(systemImage: "key", label: "Passcode", value: passcode, copyableValue: passcode)
+						}
+						if let dialIn = event.meetingDialIn, !dialIn.isEmpty {
+							DetailLine(systemImage: "phone", label: "Dial-in", value: dialIn, copyableValue: dialIn)
+						}
+						if let phoneID = event.meetingPhoneID, !phoneID.isEmpty {
+							DetailLine(systemImage: "phone.badge.plus", label: "Phone conference ID", value: phoneID, copyableValue: phoneID)
+						}
+						if let organizer = event.organizer, !organizer.isEmpty {
+							DetailLine(systemImage: "person", label: "Organizer", value: organizer)
+						}
+						if let source = event.source, !source.isEmpty {
+							DetailLine(systemImage: "folder", label: "Calendar", value: source)
+						}
 					}
-					if let meetingID = event.meetingID, !meetingID.isEmpty {
-						DetailLine(systemImage: "number", value: "Meeting ID: \(meetingID)")
-					}
-					if let passcode = event.meetingPasscode, !passcode.isEmpty {
-						DetailLine(systemImage: "key", value: "Passcode: \(passcode)")
-					}
-					if let dialIn = event.meetingDialIn, !dialIn.isEmpty {
-						DetailLine(systemImage: "phone", value: "Dial-in: \(dialIn)")
-					}
-					if let phoneID = event.meetingPhoneID, !phoneID.isEmpty {
-						DetailLine(systemImage: "phone", value: "Phone conference ID: \(phoneID)")
-					}
-					if let organizer = event.organizer, !organizer.isEmpty {
-						DetailLine(systemImage: "person", value: organizer)
-					}
-					if let source = event.source, !source.isEmpty {
-						DetailLine(systemImage: "folder", value: source)
-					}
+
 					if let description = cleanDescription, !description.isEmpty {
+						Hairline()
 						VStack(alignment: .leading, spacing: 6) {
-							Text("Description")
-								.font(.caption.weight(.semibold))
+							Text("NOTES")
+								.font(.caption2.weight(.semibold))
 								.foregroundStyle(.secondary)
+								.tracking(0.5)
 							Text(description)
 								.font(.callout)
 								.textSelection(.enabled)
 								.fixedSize(horizontal: false, vertical: true)
 						}
 					}
-					actions
 				}
 				.padding(16)
 			}
-		}
-	}
-
-	private var detailHeader: some View {
-		HStack(spacing: 8) {
-			Button(action: onBack) {
-				Label("Back", systemImage: "chevron.left")
-					.labelStyle(.iconOnly)
-			}
-			.buttonStyle(.borderless)
-			.help("Back")
-			Text("Event Details")
-				.font(.headline)
-			Spacer()
-		}
-		.padding(.horizontal, 12)
-		.padding(.vertical, 10)
-	}
-
-	private var actions: some View {
-		HStack(spacing: 10) {
-			Spacer()
-			if let meetingURL = event.meetingURL, !meetingURL.isEmpty {
-				Button {
-					onOpenURL(meetingURL)
-				} label: {
-					Label("Join", systemImage: "video")
+			.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+			Hairline()
+			HStack(spacing: 8) {
+				SubtleButton(title: "Hide", systemImage: "eye.slash", role: .destructive) {
+					onHide(event.uid)
 				}
-				.buttonStyle(.borderedProminent)
+				Spacer()
+				if let meetingURL = event.meetingURL, !meetingURL.isEmpty {
+					JoinPillButton(title: "Join Meeting", prominent: true) {
+						onOpenURL(meetingURL)
+					}
+				}
 			}
-			Button("Hide", role: .destructive) {
-				onHide(event.uid)
-			}
-			.buttonStyle(.bordered)
-			Spacer()
+			.padding(.horizontal, 12)
+			.padding(.vertical, 8)
 		}
-		.controlSize(.regular)
-		.padding(.top, 4)
 	}
 
 	private var cleanDescription: String? {
@@ -724,16 +1059,21 @@ private struct EventDetailView: View {
 
 private struct TimeColumn: View {
 	let event: CalendarEvent
+	let isOngoing: Bool
 
 	var body: some View {
 		VStack(alignment: .trailing, spacing: 1) {
 			Text(event.timePrimaryText)
 				.font(.callout.monospacedDigit().weight(.medium))
-				.foregroundStyle(event.stale == true ? Color.red : Color.secondary)
+				.foregroundStyle(
+					event.stale == true
+						? Color.red
+						: (isOngoing ? Color.accentColor : Color.primary)
+				)
 				.lineLimit(1)
 			if !event.timeSecondaryText.isEmpty {
 				Text(event.timeSecondaryText)
-					.font(.caption.monospacedDigit())
+					.font(.caption2.monospacedDigit())
 					.foregroundStyle(.secondary)
 					.lineLimit(1)
 			}
@@ -741,7 +1081,7 @@ private struct TimeColumn: View {
 	}
 }
 
-private struct SearchField: NSViewRepresentable {
+private struct BorderlessSearchField: NSViewRepresentable {
 	@Binding var text: String
 	@Binding var focusRequest: Int
 
@@ -749,27 +1089,35 @@ private struct SearchField: NSViewRepresentable {
 		Coordinator(text: $text)
 	}
 
-	func makeNSView(context: Context) -> NSSearchField {
-		let field = NSSearchField()
-		field.placeholderString = "Search events"
+	func makeNSView(context: Context) -> NSTextField {
+		let field = NSTextField()
+		field.placeholderString = "Search events…"
 		field.delegate = context.coordinator
-		field.sendsSearchStringImmediately = true
-		field.controlSize = .regular
+		field.isBordered = false
+		field.isBezeled = false
+		field.drawsBackground = false
+		field.focusRingType = .none
+		field.font = .systemFont(ofSize: NSFont.smallSystemFontSize + 1)
+		field.textColor = .labelColor
+		field.usesSingleLineMode = true
+		field.cell?.isScrollable = true
+		field.cell?.wraps = false
 		return field
 	}
 
-	func updateNSView(_ field: NSSearchField, context: Context) {
+	func updateNSView(_ field: NSTextField, context: Context) {
 		if field.stringValue != text {
 			field.stringValue = text
 		}
 		guard context.coordinator.focusRequest != focusRequest else { return }
 		context.coordinator.focusRequest = focusRequest
 		DispatchQueue.main.async {
+			field.window?.makeKey()
 			field.window?.makeFirstResponder(field)
 		}
 	}
 
-	final class Coordinator: NSObject, NSSearchFieldDelegate {
+	final class Coordinator: NSObject, NSTextFieldDelegate {
 		@Binding var text: String
 		var focusRequest = 0
 
@@ -778,7 +1126,7 @@ private struct SearchField: NSViewRepresentable {
 		}
 
 		func controlTextDidChange(_ obj: Notification) {
-			guard let field = obj.object as? NSSearchField else { return }
+			guard let field = obj.object as? NSTextField else { return }
 			text = field.stringValue
 		}
 	}
@@ -846,16 +1194,71 @@ private extension CalendarEvent {
 		}
 		return timeSecondary ?? ""
 	}
+
+	var cleanLocation: String? {
+		guard let location else { return nil }
+		let cleaned = location
+			.replacingOccurrences(of: "\\r\\n", with: ", ")
+			.replacingOccurrences(of: "\\n", with: ", ")
+			.replacingOccurrences(of: "\\,", with: ",")
+			.replacingOccurrences(of: "\r\n", with: ", ")
+			.replacingOccurrences(of: "\n", with: ", ")
+			.trimmingCharacters(in: .whitespacesAndNewlines)
+		return cleaned.isEmpty ? nil : cleaned
+	}
 }
 
-final class HelperApp: NSObject, NSApplicationDelegate {
+private final class GlassPopoverPanel: NSPanel {
+	override var canBecomeKey: Bool { true }
+	override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+	private let panelSize = NSSize(width: 400, height: 560)
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-	private let popover = NSPopover()
 	private let model = CalendarModel()
-	private let decoder = JSONDecoder()
 	private let encoder = JSONEncoder()
 	private var keyMonitor: Any?
-	private lazy var hostingController = NSHostingController(rootView: CalendarPopoverView(model: model))
+	private var globalClickMonitor: Any?
+	private var lastClosedAt: Date = .distantPast
+
+	private lazy var hostingController: NSHostingController<CalendarPopoverView> = {
+		let controller = NSHostingController(rootView: CalendarPopoverView(model: model))
+		controller.view.wantsLayer = true
+		controller.view.layer?.backgroundColor = NSColor.clear.cgColor
+		return controller
+	}()
+
+	private lazy var panel: GlassPopoverPanel = {
+		let panel = GlassPopoverPanel(
+			contentRect: NSRect(origin: .zero, size: panelSize),
+			styleMask: [.borderless, .nonactivatingPanel],
+			backing: .buffered,
+			defer: false
+		)
+		panel.isOpaque = false
+		panel.backgroundColor = .clear
+		panel.hasShadow = true
+		panel.level = .popUpMenu
+		panel.isMovable = false
+		panel.hidesOnDeactivate = false
+		panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+		panel.delegate = self
+
+		let glassView = NSGlassEffectView(frame: NSRect(origin: .zero, size: panelSize))
+		glassView.style = .regular
+		glassView.cornerRadius = 22
+		glassView.autoresizingMask = [.width, .height]
+
+		let contentView = hostingController.view
+		contentView.frame = glassView.bounds
+		contentView.autoresizingMask = [.width, .height]
+		glassView.contentView = contentView
+
+		panel.contentView = glassView
+		return panel
+	}()
 
 	func applicationDidFinishLaunching(_ notification: Notification) {
 		NSApp.setActivationPolicy(.accessory)
@@ -867,19 +1270,38 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 		model.onCopyConfigPath = { [weak self] in self?.send(HelperEvent(type: "copy_config_path")) }
 		model.onQuit = { [weak self] in self?.send(HelperEvent(type: "quit")) }
 
-		popover.behavior = .transient
-		popover.contentSize = NSSize(width: 420, height: 560)
-		popover.contentViewController = hostingController
 		keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-			guard event.keyCode == 53, self?.popover.isShown == true else { return event }
-			if self?.model.selectedEvent != nil {
-				self?.model.hideDetails()
-			} else if self?.model.showingHiddenEvents == true {
-				self?.model.hideHiddenEvents()
-			} else {
-				self?.popover.performClose(nil)
+			guard let self, self.panel.isVisible else { return event }
+			if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "f" {
+				self.model.popToList()
+				self.model.requestSearchFocus()
+				return nil
 			}
-			return nil
+			if event.keyCode == 53 {
+				if self.model.route != .list {
+					self.model.popToList()
+				} else if !self.model.searchText.isEmpty {
+					self.model.searchText = ""
+				} else {
+					self.hidePanel()
+				}
+				return nil
+			}
+			return event
+		}
+
+		globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+			DispatchQueue.main.async {
+				guard let self, self.panel.isVisible else { return }
+				let mouseLocation = NSEvent.mouseLocation
+				if self.panel.frame.contains(mouseLocation) {
+					return
+				}
+				if let statusFrame = self.statusItem.button?.window?.frame, statusFrame.contains(mouseLocation) {
+					return
+				}
+				self.hidePanel()
+			}
 		}
 
 		if let button = statusItem.button {
@@ -898,6 +1320,18 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 		if let keyMonitor {
 			NSEvent.removeMonitor(keyMonitor)
 		}
+		if let globalClickMonitor {
+			NSEvent.removeMonitor(globalClickMonitor)
+		}
+	}
+
+	func windowDidResignKey(_ notification: Notification) {
+		guard panel.isVisible else { return }
+		let mouseLocation = NSEvent.mouseLocation
+		if let statusFrame = statusItem.button?.window?.frame, statusFrame.contains(mouseLocation) {
+			return
+		}
+		hidePanel()
 	}
 
 	@objc private func statusItemClicked() {
@@ -905,10 +1339,15 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 			showContextMenu()
 			return
 		}
+		// Prevent instant re-open if resignKey just dismissed the panel on the same click.
+		if !panel.isVisible && Date().timeIntervalSince(lastClosedAt) < 0.2 {
+			return
+		}
 		send(HelperEvent(type: "activate"))
 	}
 
 	private func showContextMenu() {
+		hidePanel()
 		let menu = NSMenu()
 		menu.addItem(menuItem(title: "Show Calendar", action: #selector(showCalendarFromMenu)))
 		menu.addItem(menuItem(title: "Sync", action: #selector(syncFromMenu)))
@@ -927,18 +1366,21 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 		return item
 	}
 
-	@objc private func showCalendarFromMenu() { showPopover() }
+	@objc private func showCalendarFromMenu() { showPanel() }
 	@objc private func syncFromMenu() { send(HelperEvent(type: "sync")) }
 	@objc private func copyConfigPathFromMenu() { send(HelperEvent(type: "copy_config_path")) }
 	@objc private func quitFromMenu() { send(HelperEvent(type: "quit")) }
 
 	private func readCommands() {
 		DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+			let decoder = JSONDecoder()
 			while let line = readLine() {
-				guard let self, let data = line.data(using: .utf8) else { continue }
+				guard let data = line.data(using: .utf8) else { continue }
 				do {
-					let command = try self.decoder.decode(Command.self, from: data)
-					DispatchQueue.main.async { self.handle(command) }
+					let command = try decoder.decode(Command.self, from: data)
+					DispatchQueue.main.async { [weak self] in
+						self?.handle(command)
+					}
 				} catch {
 					fputs("calbar-macos-helper: invalid command: \(error)\n", stderr)
 				}
@@ -950,19 +1392,17 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 	private func handle(_ command: Command) {
 		switch command.type {
 		case "show":
-			showPopover()
+			showPanel()
 		case "hide":
-			model.resetNavigation()
-			popover.performClose(nil)
+			hidePanel()
 		case "toggle":
-			if popover.isShown {
-				model.resetNavigation()
-				popover.performClose(nil)
+			if panel.isVisible {
+				hidePanel()
 			} else {
-				showPopover()
+				showPanel()
 			}
 		case "search":
-			showPopover()
+			showPanel()
 			model.resetNavigation()
 			model.requestSearchFocus()
 		case "set_tray_state":
@@ -984,12 +1424,46 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 		}
 	}
 
-	private func showPopover() {
-		guard let button = statusItem.button else { return }
+	private func positionPanel() {
+		guard let buttonWindow = statusItem.button?.window else { return }
+		let buttonFrame = buttonWindow.frame
+		let screen = buttonWindow.screen ?? NSScreen.main
+		let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+		let margin: CGFloat = 8
+		var x = buttonFrame.midX - panelSize.width / 2
+		x = min(x, visibleFrame.maxX - panelSize.width - margin)
+		x = max(x, visibleFrame.minX + margin)
+
+		var y = buttonFrame.minY - panelSize.height - 6
+		y = max(y, visibleFrame.minY + margin)
+
+		panel.setFrame(NSRect(x: round(x), y: round(y), width: panelSize.width, height: panelSize.height), display: true)
+	}
+
+	private func showPanel() {
 		model.resetNavigation()
-		if popover.isShown { return }
-		popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-		NSApp.activate()
+		positionPanel()
+		if !panel.isVisible {
+			panel.alphaValue = 0
+			panel.makeKeyAndOrderFront(nil)
+			NSApp.activate()
+			NSAnimationContext.runAnimationGroup { context in
+				context.duration = 0.14
+				context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+				panel.animator().alphaValue = 1
+			}
+		} else {
+			panel.makeKeyAndOrderFront(nil)
+			NSApp.activate()
+		}
+	}
+
+	private func hidePanel() {
+		guard panel.isVisible else { return }
+		lastClosedAt = Date()
+		model.resetNavigation()
+		panel.orderOut(nil)
 	}
 
 	private func setTrayState(_ state: String) {
@@ -1022,7 +1496,9 @@ final class HelperApp: NSObject, NSApplicationDelegate {
 	}
 }
 
-let app = NSApplication.shared
-let delegate = HelperApp()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+	let app = NSApplication.shared
+	let delegate = HelperApp()
+	app.delegate = delegate
+	app.run()
+}

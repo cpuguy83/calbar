@@ -2,7 +2,7 @@
 
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
-MACOSX_DEPLOYMENT_TARGET ?= 26.0
+MACOSX_DEPLOYMENT_TARGET ?= 27.0
 
 all: build
 
