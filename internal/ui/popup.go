@@ -1857,6 +1857,8 @@ func (p *Popup) populateAllDayEvents(events []calendar.Event, now time.Time, aut
 		preview.SetXalign(0)
 		preview.SetHexpand(true)
 		preview.SetEllipsize(pango.EllipsizeEndValue)
+		// Fill the available space without determining the popup width.
+		preview.SetMaxWidthChars(1)
 		appendOwned(toggleBar, &preview.Widget, preview)
 	} else {
 		spacer := gtk.NewBox(gtk.OrientationHorizontalValue, 0)
