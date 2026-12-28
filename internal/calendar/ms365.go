@@ -3,6 +3,7 @@ package calendar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,10 +25,25 @@ const (
 	calendarReadScope = "Calendars.Read"
 )
 
+var errGraphUnauthorized = errors.New("graph unauthorized")
+
 // tokenProvider can acquire access tokens.
 type tokenProvider interface {
 	GetToken(ctx context.Context) (*auth.Token, error)
 	Close() error
+}
+
+// tokenRefresher is an optional interface implemented by token providers that
+// can force-refresh a rejected access token.
+type tokenRefresher interface {
+	ForceRefresh(ctx context.Context) (*auth.Token, error)
+}
+
+func refreshAuthToken(ctx context.Context, tp tokenProvider) (*auth.Token, error) {
+	if r, ok := tp.(tokenRefresher); ok {
+		return r.ForceRefresh(ctx)
+	}
+	return tp.GetToken(ctx)
 }
 
 // MS365Source fetches events from Microsoft 365 calendar via Graph API.
@@ -110,6 +126,14 @@ func (s *MS365Source) Fetch(ctx context.Context, end time.Time) ([]Event, error)
 	start := time.Now().Add(-24 * time.Hour)
 
 	events, err := s.fetchCalendarView(ctx, token.AccessToken, start, end)
+	if errors.Is(err, errGraphUnauthorized) {
+		slog.Info("ms365 graph returned 401, refreshing token", "source", s.name)
+		refreshed, refreshErr := refreshAuthToken(ctx, s.auth)
+		if refreshErr != nil {
+			return nil, fmt.Errorf("refresh token after 401: %w", refreshErr)
+		}
+		events, err = s.fetchCalendarView(ctx, refreshed.AccessToken, start, end)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("fetch calendar: %w", err)
 	}
@@ -253,6 +277,10 @@ func (s *MS365Source) fetchPage(ctx context.Context, accessToken, reqURL string)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, "", fmt.Errorf("%w: graph API error: status 401: %s", errGraphUnauthorized, string(body))
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return nil, "", fmt.Errorf("graph API error: status %d: %s", resp.StatusCode, string(body))

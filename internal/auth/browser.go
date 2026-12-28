@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,12 +19,13 @@ import (
 // BrowserAuth provides authentication via MSAL interactive browser auth.
 // This is used as a fallback when the broker is not available.
 type BrowserAuth struct {
-	client      public.Client
-	clientID    string
-	authority   string
-	redirectURI string
-	scopes      []string
-	openURL     func(string) error
+	client        public.Client
+	cacheAccessor *tokenCacheAccessor
+	clientID      string
+	authority     string
+	redirectURI   string
+	scopes        []string
+	openURL       func(string) error
 
 	mu          sync.Mutex
 	cachedToken *Token
@@ -88,6 +91,7 @@ func NewBrowserAuth(clientID string, scopes []string, opts ...BrowserAuthOption)
 
 	if cacheFile != "" {
 		accessor := &tokenCacheAccessor{path: cacheFile}
+		b.cacheAccessor = accessor
 		msalOpts = append(msalOpts, public.WithCache(accessor))
 	}
 
@@ -110,6 +114,26 @@ func (b *BrowserAuth) GetToken(ctx context.Context) (*Token, error) {
 		return b.cachedToken, nil
 	}
 
+	return b.acquireTokenLocked(ctx)
+}
+
+// ForceRefresh clears any cached access token and acquires a fresh one,
+// redeeming a cached refresh token silently first before falling back to
+// interactive browser authentication.
+func (b *BrowserAuth) ForceRefresh(ctx context.Context) (*Token, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.cachedToken = nil
+	if b.cacheAccessor != nil {
+		b.cacheAccessor.setSkipAccessTokens(b.clientID)
+		defer b.cacheAccessor.setSkipAccessTokens("")
+	}
+
+	return b.acquireTokenLocked(ctx)
+}
+
+func (b *BrowserAuth) acquireTokenLocked(ctx context.Context) (*Token, error) {
 	// Try to get accounts from cache
 	accounts, err := b.client.Accounts(ctx)
 	if err != nil {
@@ -173,6 +197,15 @@ func (b *BrowserAuth) Close() error {
 // tokenCacheAccessor implements cache.ExportReplace for MSAL token caching.
 type tokenCacheAccessor struct {
 	path string
+
+	mu                       sync.Mutex
+	skipAccessTokensClientID string
+}
+
+func (t *tokenCacheAccessor) setSkipAccessTokens(clientID string) {
+	t.mu.Lock()
+	t.skipAccessTokensClientID = clientID
+	t.mu.Unlock()
 }
 
 func (t *tokenCacheAccessor) Replace(ctx context.Context, cache cache.Unmarshaler, hints cache.ReplaceHints) error {
@@ -183,7 +216,57 @@ func (t *tokenCacheAccessor) Replace(ctx context.Context, cache cache.Unmarshale
 	if err != nil {
 		return err
 	}
+
+	t.mu.Lock()
+	skipClientID := t.skipAccessTokensClientID
+	t.mu.Unlock()
+	if skipClientID != "" {
+		if stripped, err := stripClientAccessTokens(data, skipClientID); err == nil {
+			data = stripped
+		}
+	}
+
 	return cache.Unmarshal(data)
+}
+
+// stripClientAccessTokens removes cached AccessToken entries for clientID while
+// preserving RefreshToken, Account, and other MSAL cache sections so MSAL
+// redeems the refresh token on the next AcquireTokenSilent call.
+func stripClientAccessTokens(data []byte, clientID string) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, err
+	}
+	rawAT, ok := root["AccessToken"]
+	if !ok || len(rawAT) == 0 {
+		return data, nil
+	}
+
+	var tokens map[string]json.RawMessage
+	if err := json.Unmarshal(rawAT, &tokens); err != nil {
+		return nil, err
+	}
+
+	changed := false
+	for k, v := range tokens {
+		var entry struct {
+			ClientID string `json:"client_id"`
+		}
+		if err := json.Unmarshal(v, &entry); err == nil && strings.EqualFold(entry.ClientID, clientID) {
+			delete(tokens, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return data, nil
+	}
+
+	updatedAT, err := json.Marshal(tokens)
+	if err != nil {
+		return nil, err
+	}
+	root["AccessToken"] = updatedAT
+	return json.Marshal(root)
 }
 
 func (t *tokenCacheAccessor) Export(ctx context.Context, cache cache.Marshaler, hints cache.ExportHints) error {

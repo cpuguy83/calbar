@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -52,12 +53,13 @@ type A365Source struct {
 	initOnce sync.Once
 	initErr  error
 
-	mcpMu       sync.Mutex
-	sessionID   string
-	toolName    string
-	toolProps   map[string]struct{}
-	initialized bool
-	reqID       atomic.Int64
+	mcpMu        sync.Mutex
+	sessionID    string
+	sessionToken string
+	toolName     string
+	toolProps    map[string]struct{}
+	initialized  bool
+	reqID        atomic.Int64
 }
 
 // NewA365Source creates a new Agent 365 Calendar MCP source.
@@ -73,10 +75,18 @@ func NewA365Source(cfg A365Config) *A365Source {
 	} else {
 		cfg.Scopes = slices.Clone(cfg.Scopes)
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Syncs run minutes apart; expire idle pooled connections quickly so we
+	// reuse HTTP/2 within a single sync without hitting zombie sockets later.
+	transport.IdleConnTimeout = 30 * time.Second
+	transport.ResponseHeaderTimeout = 20 * time.Second
+	transport.TLSHandshakeTimeout = 10 * time.Second
+
 	return &A365Source{
 		cfg: cfg,
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   45 * time.Second,
+			Transport: transport,
 		},
 	}
 }
@@ -142,10 +152,25 @@ func (s *A365Source) Fetch(ctx context.Context, end time.Time) ([]Event, error) 
 		return nil, fmt.Errorf("get token: %w", err)
 	}
 
+	// Agent 365 binds an MCP session to the access token presented during
+	// initialize; reset the session whenever MSAL rotates the access token.
+	s.resetSessionIfTokenChanged(token.AccessToken)
+
 	start := time.Now().Add(-24 * time.Hour)
 	events, err := s.fetchCalendarView(ctx, token.AccessToken, start, end)
-	if errors.Is(err, errMCPSessionExpired) {
+	if errors.Is(err, errMCPUnauthorized) {
+		slog.Info("a365 auth/session expired, resetting MCP session and refreshing token", "source", s.cfg.Name)
 		s.resetSession()
+		s.client.CloseIdleConnections()
+		refreshed, refreshErr := refreshAuthToken(ctx, s.auth)
+		if refreshErr != nil {
+			return nil, fmt.Errorf("refresh token after auth error: %w", refreshErr)
+		}
+		events, err = s.fetchCalendarView(ctx, refreshed.AccessToken, start, end)
+	} else if errors.Is(err, errMCPSessionExpired) || (ctx.Err() == nil && isTransientMCPTransportErr(err)) {
+		slog.Info("a365 transient MCP/network error, resetting session and retrying", "source", s.cfg.Name, "error", err)
+		s.resetSession()
+		s.client.CloseIdleConnections()
 		events, err = s.fetchCalendarView(ctx, token.AccessToken, start, end)
 	}
 	if err != nil {
@@ -154,15 +179,59 @@ func (s *A365Source) Fetch(ctx context.Context, end time.Time) ([]Event, error) 
 	return events, nil
 }
 
-var errMCPSessionExpired = errors.New("mcp session expired")
+var (
+	errMCPSessionExpired = errors.New("mcp session expired")
+	errMCPUnauthorized   = errors.New("mcp unauthorized")
+)
+
+func (s *A365Source) resetSessionIfTokenChanged(accessToken string) {
+	s.mcpMu.Lock()
+	changed := s.sessionToken != "" && s.sessionToken != accessToken
+	if changed {
+		s.sessionID = ""
+		s.sessionToken = ""
+		s.toolName = ""
+		s.toolProps = nil
+		s.initialized = false
+	}
+	s.mcpMu.Unlock()
+	if changed {
+		slog.Debug("a365 access token rotated, resetting MCP session", "source", s.cfg.Name)
+	}
+}
 
 func (s *A365Source) resetSession() {
 	s.mcpMu.Lock()
 	s.sessionID = ""
+	s.sessionToken = ""
 	s.toolName = ""
 	s.toolProps = nil
 	s.initialized = false
 	s.mcpMu.Unlock()
+}
+
+func isTransientMCPTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return false
+}
+
+func isA365AuthToolError(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "aadsts500133") ||
+		strings.Contains(lower, "aadsts70008") ||
+		strings.Contains(lower, "aadsts50173") ||
+		strings.Contains(lower, "assertion is not within its valid time range") ||
+		strings.Contains(lower, "failed to acquire standard obo token") ||
+		strings.Contains(lower, "token is expired")
 }
 
 func (s *A365Source) ensureInitialized(ctx context.Context, accessToken string) (string, map[string]struct{}, error) {
@@ -213,6 +282,7 @@ func (s *A365Source) ensureInitialized(ctx context.Context, accessToken string) 
 	}
 
 	s.mcpMu.Lock()
+	s.sessionToken = accessToken
 	s.toolName = tool.Name
 	s.toolProps = props
 	s.initialized = true
@@ -362,6 +432,9 @@ func (s *A365Source) callMCP(ctx context.Context, accessToken, method string, pa
 		return nil, fmt.Errorf("read mcp response: %w", err)
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: mcp %s HTTP 401: %s", errMCPUnauthorized, method, strings.TrimSpace(string(body)))
+	}
 	if resp.StatusCode == http.StatusNotFound && sid != "" {
 		return nil, errMCPSessionExpired
 	}
@@ -472,7 +545,11 @@ func parseA365ToolResult(raw json.RawMessage) ([]graphEvent, error) {
 				msgs = append(msgs, c.Text)
 			}
 		}
-		return nil, fmt.Errorf("a365 tool error: %s", strings.Join(msgs, "; "))
+		joined := strings.Join(msgs, "; ")
+		if isA365AuthToolError(joined) {
+			return nil, fmt.Errorf("%w: a365 tool error: %s", errMCPUnauthorized, joined)
+		}
+		return nil, fmt.Errorf("a365 tool error: %s", joined)
 	}
 
 	if len(toolResult.StructuredContent) > 0 && string(toolResult.StructuredContent) != "null" {

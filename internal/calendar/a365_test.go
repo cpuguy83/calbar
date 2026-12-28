@@ -176,3 +176,266 @@ func TestParseGraphDateTime_HandlesOffsetsAndWindowsTZ(t *testing.T) {
 		t.Fatalf("got %s, want %s", gotWin, want)
 	}
 }
+
+type refreshableTokenProvider struct {
+	token        string
+	refreshedTok string
+	refreshes    atomic.Int32
+}
+
+func (p *refreshableTokenProvider) GetToken(context.Context) (*auth.Token, error) {
+	return &auth.Token{AccessToken: p.token, ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+func (p *refreshableTokenProvider) ForceRefresh(context.Context) (*auth.Token, error) {
+	p.refreshes.Add(1)
+	p.token = p.refreshedTok
+	return &auth.Token{AccessToken: p.token, ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+func (p *refreshableTokenProvider) Close() error { return nil }
+
+func TestA365SourceFetch_RecoversFrom401ByResettingSessionAndRefreshingToken(t *testing.T) {
+	var initCount atomic.Int32
+	var rejectOldToken atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+
+		if rejectOldToken.Load() && (r.Header.Get("Authorization") != "Bearer fresh-token" || r.Header.Get("Mcp-Session-Id") == "sess-1") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+
+		writeRPC := func(result any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  result,
+			})
+		}
+
+		switch req.Method {
+		case "initialize":
+			n := initCount.Add(1)
+			w.Header().Set("Mcp-Session-Id", fmt.Sprintf("sess-%d", n))
+			writeRPC(map[string]any{"protocolVersion": a365MCPProtocolVersion})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			writeRPC(map[string]any{
+				"tools": []map[string]any{
+					{"name": "ListCalendarView", "inputSchema": map[string]any{"properties": map[string]any{}}},
+				},
+			})
+		case "tools/call":
+			writeRPC(map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": `{"value":[{"id":"e1","subject":"Sync","start":{"dateTime":"2026-12-15T17:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-15T18:00:00","timeZone":"UTC"}}]}`},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	tp := &refreshableTokenProvider{token: "old-token", refreshedTok: "fresh-token"}
+	src := NewA365Source(A365Config{Name: "MSFT", Endpoint: srv.URL})
+	src.auth = tp
+
+	// First fetch initializes sess-1 with old-token.
+	events, err := src.Fetch(context.Background(), time.Now().Add(24*time.Hour))
+	if err != nil || len(events) != 1 {
+		t.Fatalf("initial Fetch() = (%d events, %v), want (1, nil)", len(events), err)
+	}
+
+	// Simulate expired session + token returning HTTP 401.
+	rejectOldToken.Store(true)
+	events, err = src.Fetch(context.Background(), time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("Fetch() after 401 failed: %v", err)
+	}
+	if len(events) != 1 || events[0].Summary != "Sync" {
+		t.Fatalf("Fetch() after 401 events = %#v, want Sync", events)
+	}
+	if got := tp.refreshes.Load(); got != 1 {
+		t.Fatalf("ForceRefresh calls = %d, want 1", got)
+	}
+	if got := initCount.Load(); got != 2 {
+		t.Fatalf("MCP initialize calls = %d, want 2 (re-initialized after 401)", got)
+	}
+}
+
+func TestA365SourceFetch_ResetsSessionOnTokenRotationAndOBOAuthError(t *testing.T) {
+	var initCount atomic.Int32
+	var returnOBOErrorOnce atomic.Bool
+	sessionBoundToken := map[string]string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+
+		writeRPC := func(result any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  result,
+			})
+		}
+
+		switch req.Method {
+		case "initialize":
+			n := initCount.Add(1)
+			sid := fmt.Sprintf("sess-%d", n)
+			sessionBoundToken[sid] = r.Header.Get("Authorization")
+			w.Header().Set("Mcp-Session-Id", sid)
+			writeRPC(map[string]any{"protocolVersion": a365MCPProtocolVersion})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			writeRPC(map[string]any{
+				"tools": []map[string]any{
+					{"name": "ListCalendarView", "inputSchema": map[string]any{"properties": map[string]any{}}},
+				},
+			})
+		case "tools/call":
+			sid := r.Header.Get("Mcp-Session-Id")
+			if returnOBOErrorOnce.Swap(false) {
+				writeRPC(map[string]any{
+					"isError": true,
+					"content": []map[string]any{
+						{"type": "text", "text": "Error executing tool: Failed to acquire standard OBO token: AADSTS500133: Assertion is not within its valid time range."},
+					},
+				})
+				return
+			}
+			if got := sessionBoundToken[sid]; got != r.Header.Get("Authorization") {
+				t.Errorf("session %s bound to %q, called with %q", sid, got, r.Header.Get("Authorization"))
+			}
+			writeRPC(map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": `{"value":[{"id":"e1","subject":"Sync","start":{"dateTime":"2026-12-15T17:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-15T18:00:00","timeZone":"UTC"}}]}`},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	tp := &refreshableTokenProvider{token: "tok-1", refreshedTok: "tok-3"}
+	src := NewA365Source(A365Config{Name: "MSFT", Endpoint: srv.URL})
+	src.auth = tp
+
+	// 1. Initial fetch creates sess-1 bound to tok-1.
+	if _, err := src.Fetch(context.Background(), time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatalf("initial Fetch() error = %v", err)
+	}
+	if got := initCount.Load(); got != 1 {
+		t.Fatalf("initCount = %d, want 1", got)
+	}
+
+	// 2. Silent MSAL rotation to tok-2 must automatically reset the session -> sess-2.
+	tp.token = "tok-2"
+	if _, err := src.Fetch(context.Background(), time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatalf("Fetch() after token rotation error = %v", err)
+	}
+	if got := initCount.Load(); got != 2 {
+		t.Fatalf("initCount after token rotation = %d, want 2", got)
+	}
+
+	// 3. HTTP 200 MCP tool error with AADSTS500133 must reset session, ForceRefresh -> tok-3, and retry -> sess-3.
+	returnOBOErrorOnce.Store(true)
+	events, err := src.Fetch(context.Background(), time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("Fetch() after OBO AADSTS500133 error = %v", err)
+	}
+	if len(events) != 1 || events[0].Summary != "Sync" {
+		t.Fatalf("unexpected events after OBO recovery: %#v", events)
+	}
+	if got := tp.refreshes.Load(); got != 1 {
+		t.Fatalf("ForceRefresh calls = %d, want 1", got)
+	}
+	if got := initCount.Load(); got != 3 {
+		t.Fatalf("initCount after OBO recovery = %d, want 3", got)
+	}
+}
+
+func TestA365SourceFetch_RetriesOnceOnHeaderTimeout(t *testing.T) {
+	var callAttempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+
+		writeRPC := func(result any) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  result,
+			})
+		}
+
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sess-timeout")
+			writeRPC(map[string]any{"protocolVersion": a365MCPProtocolVersion})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			writeRPC(map[string]any{
+				"tools": []map[string]any{
+					{"name": "ListCalendarView", "inputSchema": map[string]any{"properties": map[string]any{}}},
+				},
+			})
+		case "tools/call":
+			if callAttempts.Add(1) == 1 {
+				// Stall past the test client's ResponseHeaderTimeout on the first attempt.
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-r.Context().Done():
+				}
+				return
+			}
+			writeRPC(map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": `{"value":[{"id":"e1","subject":"Recovered","start":{"dateTime":"2026-12-16T18:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-16T19:00:00","timeZone":"UTC"}}]}`},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	src := NewA365Source(A365Config{Name: "MSFT", Endpoint: srv.URL})
+	src.auth = staticTokenProvider{token: "test-token"}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 50 * time.Millisecond
+	src.client = &http.Client{Timeout: 5 * time.Second, Transport: tr}
+
+	events, err := src.Fetch(context.Background(), time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("Fetch() after transient header timeout error = %v", err)
+	}
+	if len(events) != 1 || events[0].Summary != "Recovered" {
+		t.Fatalf("events = %#v, want Recovered", events)
+	}
+	if got := callAttempts.Load(); got != 2 {
+		t.Fatalf("tools/call attempts = %d, want 2", got)
+	}
+}
