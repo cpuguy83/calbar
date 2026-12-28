@@ -36,14 +36,19 @@ type SyncConfig struct {
 // that executes a shell command to retrieve the value at runtime.
 // If both a field and its _cmd variant are set, the direct value takes precedence.
 type SourceConnectionConfig struct {
-	Type        string   `yaml:"type"` // "ics", "caldav", "icloud", "ms365"
+	Type        string   `yaml:"type"` // "ics", "caldav", "icloud", "ms365", "a365", "macos"
 	URL         string   `yaml:"url"`
 	URLCmd      string   `yaml:"url_cmd,omitempty"`
 	Username    string   `yaml:"username,omitempty"`
 	UsernameCmd string   `yaml:"username_cmd,omitempty"`
 	Password    string   `yaml:"password,omitempty"`
 	PasswordCmd string   `yaml:"password_cmd,omitempty"`
-	Calendars   []string `yaml:"calendars,omitempty"` // For CalDAV/iCloud/MS365: which calendars to sync
+	Calendars   []string `yaml:"calendars,omitempty"`    // For CalDAV/iCloud/MS365/macOS: which calendars to sync
+	Browser     string   `yaml:"browser,omitempty"`      // For MS365/A365: optional browser app/command for interactive auth
+	ClientID    string   `yaml:"client_id,omitempty"`    // For MS365/A365: Entra application (client) ID
+	TenantID    string   `yaml:"tenant_id,omitempty"`    // For MS365/A365: optional Entra tenant ID
+	Scopes      []string `yaml:"scopes,omitempty"`       // For MS365/A365: optional OAuth scopes override
+	RedirectURI string   `yaml:"redirect_uri,omitempty"` // For MS365/A365: optional MSAL loopback redirect URI
 }
 
 // isEmpty returns true if no connection fields are set.
@@ -52,7 +57,12 @@ func (s *SourceConnectionConfig) isEmpty() bool {
 		s.URL == "" && s.URLCmd == "" &&
 		s.Username == "" && s.UsernameCmd == "" &&
 		s.Password == "" && s.PasswordCmd == "" &&
-		len(s.Calendars) == 0
+		len(s.Calendars) == 0 &&
+		s.Browser == "" &&
+		s.ClientID == "" &&
+		s.TenantID == "" &&
+		len(s.Scopes) == 0 &&
+		s.RedirectURI == ""
 }
 
 // SourceConfig configures a calendar source.
@@ -102,7 +112,7 @@ type UIConfig struct {
 	TimeRange         time.Duration  `yaml:"time_range"`          // How far ahead to look (default: 7 days)
 	MaxEvents         int            `yaml:"max_events"`          // Max events to show (default: 20)
 	Theme             string         `yaml:"theme"`               // "system", "light", "dark"
-	Backend           string         `yaml:"backend"`             // "auto", "gtk", "menu" (default: auto)
+	Backend           string         `yaml:"backend"`             // "auto", "native", "gtk", "menu" (default: auto)
 	CSSFile           string         `yaml:"css_file,omitempty"`  // Optional GTK CSS override file
 	Menu              MenuConfig     `yaml:"menu"`                // Menu-specific configuration
 	EventEndGrace     time.Duration  `yaml:"event_end_grace"`     // Keep events visible after they end (default: 5m)
@@ -265,7 +275,7 @@ func (s *SourceConfig) Validate() error {
 
 	if s.ConfigCmd != "" {
 		if !s.SourceConnectionConfig.isEmpty() {
-			return fmt.Errorf("source %q: config_cmd and inline connection fields (type, url, url_cmd, username, username_cmd, password, password_cmd, calendars) are mutually exclusive", s.Name)
+			return fmt.Errorf("source %q: config_cmd and inline connection fields (type, url, url_cmd, username, username_cmd, password, password_cmd, calendars, browser, client_id, tenant_id, scopes, redirect_uri) are mutually exclusive", s.Name)
 		}
 		return nil
 	}

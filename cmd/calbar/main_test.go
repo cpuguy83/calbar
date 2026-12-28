@@ -27,6 +27,7 @@ func TestParseCLI(t *testing.T) {
 		wantErr     bool
 	}{
 		{name: "daemon", args: nil},
+		{name: "macos launchservices psn arg ignored", args: []string{"-psn_0_123456"}},
 		{name: "daemon flags", args: []string{"--config", "test.yaml", "-v"}, wantConfig: "test.yaml", wantVerbose: true},
 		{name: "base help", args: []string{"--help"}, wantHelp: true},
 		{name: "help command", args: []string{"help", "search"}, wantHelp: true, wantHelpCmd: "search"},

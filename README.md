@@ -38,6 +38,24 @@ make install-user
 sudo make install
 ```
 
+### macOS
+
+```bash
+# Build CalBar.app bundle (ad-hoc signed, menu-bar only)
+make bundle-macos
+
+# Install to ~/Applications/CalBar.app and enable LaunchAgent (starts on login)
+make install-macos
+
+# Or install into /Applications
+MACOS_APP_DIR=/Applications make install-macos
+
+# Uninstall app and LaunchAgent
+make uninstall-macos
+```
+
+On macOS, the default config path is `~/Library/Application Support/calbar/config.yaml` and LaunchAgent logs are written to `~/Library/Logs/calbar.log`.
+
 ### Dependencies
 
 - Go 1.25+
@@ -131,7 +149,7 @@ sources:
   #   username: "apple-id@example.com"
   #   password_cmd: "pass show icloud/app-password"
 
-  # Microsoft 365 via Microsoft Identity Broker (Linux SSO)
+  # Microsoft 365 via Linux broker or browser auth fallback
   - name: "Work (MS365)"
     type: ms365
 
@@ -267,9 +285,14 @@ For ICS export:
 2. Publish your calendar and copy the ICS link
 3. Add to config as an `ics` type source
 
-For native MS365 integration (uses Linux SSO via Microsoft Identity Broker):
-1. Add to config as an `ms365` type source
-2. Requires Edge browser signed in to your Microsoft account
+For native MS365 integration:
+1. Add to config as an `ms365` type source (optionally set `browser: "Microsoft Edge"` — or another app/command — to open interactive auth in a specific browser, falling back to the default browser if unavailable)
+2. On Linux, CalBar tries Microsoft Identity Broker first
+3. If the broker is unavailable, CalBar opens the browser using the Microsoft Office public client with the Microsoft Graph `.default` scope and reuses the MSAL token cache afterward
+
+For Microsoft Agent 365 (`a365`) Calendar MCP integration (useful when direct Graph auth is blocked by Conditional Access token protection):
+1. Add an `a365` type source (optionally set `browser: "Microsoft Edge"`, `client_id`, `tenant_id`, `redirect_uri`, `url`, `scopes`)
+2. CalBar authenticates via MSAL browser auth using the Work IQ public client (`ba081686-5d24-4bc6-a0d6-d034ecffed87`) against `ea9ffc3e-8a23-4a7d-836d-234d7c7565c1/McpServers.Calendar.All` by default and queries `mcp_CalendarTools` (`ListCalendarView`) over HTTP JSON-RPC
 
 ### Google Calendar
 
@@ -283,6 +306,12 @@ For native MS365 integration (uses Linux SSO via Microsoft Identity Broker):
 1. Get your CalDAV URL from your calendar provider
 2. Add to config as a `caldav` type source
 3. Optionally specify `calendars` to sync only specific calendars by name
+
+### macOS Calendar (EventKit)
+
+On macOS, CalBar can read calendars directly from Apple Calendar via EventKit:
+1. Add a source with `type: macos` (optionally list specific calendar titles or `Account/Calendar` names under `calendars:`)
+2. Allow Calendar access when macOS prompts on first sync (or enable CalBar in **System Settings → Privacy & Security → Calendars**)
 
 ### iCloud
 

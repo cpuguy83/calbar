@@ -1,6 +1,7 @@
 package calendar
 
 import (
+	"html"
 	"regexp"
 	"strings"
 )
@@ -17,17 +18,63 @@ var (
 	ms365TeamsJoinLineURLRe   = regexp.MustCompile(`(?i)\bJoin:\s*(https?://teams\.microsoft\.com/[^\s<>"']+)`)
 	ms365TeamsMeetingMarkerRe = regexp.MustCompile(`(?i)microsoft teams(?:\s+meeting|\s+need help\?)?`)
 	ms365TeamsMeetingService  = "Microsoft Teams Meeting"
+
+	htmlSkipBlockRe = regexp.MustCompile(`(?is)<(?:head|style|script)\b[^>]*>.*?</(?:head|style|script)>|<!--.*?-->`)
+	htmlBreakTagRe  = regexp.MustCompile(`(?i)<(?:br\s*/?|hr\s*/?|/(?:p|div|tr|li|h[1-6]|table|blockquote))>`)
+	htmlCellTagRe   = regexp.MustCompile(`(?i)</(?:td|th)>`)
+	htmlAnyTagRe    = regexp.MustCompile(`<[^>]+>`)
 )
 
+func htmlToPlainText(raw string) string {
+	s := normalizeLineEndings(raw)
+	s = htmlSkipBlockRe.ReplaceAllString(s, "")
+	s = htmlBreakTagRe.ReplaceAllString(s, "\n")
+	s = htmlCellTagRe.ReplaceAllString(s, " ")
+	s = htmlAnyTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\u00a0", " ")
+	s = strings.ReplaceAll(s, "\u200b", "")
+	s = strings.ReplaceAll(s, "\ufeff", "")
+	return s
+}
+
 func parseMS365MeetingDetails(raw string) (MeetingDetails, string) {
+	return parseMS365MeetingDetailsWithType(raw, "")
+}
+
+func parseMS365MeetingDetailsWithType(raw, contentType string) (MeetingDetails, string) {
+	var rawHTMLTeamsURL string
 	text := normalizeLineEndings(raw)
+	if strings.EqualFold(contentType, "html") || looksLikeHTMLBody(text) {
+		if match := ms365TeamsURLRe.FindString(text); match != "" {
+			rawHTMLTeamsURL = html.UnescapeString(trimDetectedURL(match))
+		}
+		text = htmlToPlainText(text)
+	}
+
 	details := extractMS365MeetingDetails(text)
+	if details.URL == "" && rawHTMLTeamsURL != "" {
+		details.URL = rawHTMLTeamsURL
+		if details.Service == "" {
+			details.Service = ms365TeamsMeetingService
+		}
+	}
 
 	if start := findMS365TeamsFooterStart(text); start >= 0 {
 		text = text[:start]
 	}
 
 	return details, normalizeMS365Description(text)
+}
+
+func looksLikeHTMLBody(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<body") ||
+		strings.Contains(lower, "<div") ||
+		strings.Contains(lower, "<span") ||
+		strings.Contains(lower, "<p>") ||
+		strings.Contains(lower, "<br")
 }
 
 func extractMS365MeetingDetails(text string) MeetingDetails {

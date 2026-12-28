@@ -82,10 +82,30 @@ sources:
   #       - field: title
   #         contains: "standup"
   
-  # Microsoft 365 via Microsoft Identity Broker (Linux SSO)
-  # Uses your existing browser session - no manual auth needed
+  # Microsoft 365 via Linux broker or browser auth fallback
+  # Uses broker SSO when available, otherwise opens a browser and caches tokens
   # - name: "Work (MS365)"
   #   type: ms365
+  #   browser: "Microsoft Edge"  # Optional: browser app/command for auth (falls back to default)
+
+  # Microsoft Agent 365 Calendar MCP server (pure Go, no a365 CLI required)
+  # Uses the Work IQ public client ID by default, which avoids Exchange Token Protection on macOS
+  # - name: "Work (A365)"
+  #   type: a365
+  #   browser: "Microsoft Edge"            # Optional browser for interactive auth
+  #   client_id: "ba081686-5d24-4bc6-a0d6-d034ecffed87" # Optional override
+  #   tenant_id: "your-tenant-id"          # Optional (default: organizations)
+  #   redirect_uri: "http://localhost:8400/" # Optional MSAL loopback redirect URI
+  #   url: "https://agent365.svc.cloud.microsoft/agents/servers/mcp_CalendarTools" # Optional override
+  #   scopes:                              # Optional override (default: ea9ffc3e-.../McpServers.Calendar.All)
+  #     - "ea9ffc3e-8a23-4a7d-836d-234d7c7565c1/McpServers.Calendar.All"
+
+  # macOS Calendar (EventKit — reads calendars synced in Apple Calendar on macOS)
+  # - name: "Apple Calendar"
+  #   type: macos
+  #   calendars:                           # Optional: filter by calendar title or "Account/Calendar"
+  #     - "Home"
+  #     - "iCloud/Family"
 
 # -----------------------------------------------------------------------------
 # Event Filters

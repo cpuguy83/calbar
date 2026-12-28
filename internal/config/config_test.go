@@ -185,6 +185,51 @@ func TestSourceConfigValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "config_cmd with inline browser",
+			cfg: SourceConfig{
+				Name:      "test",
+				ConfigCmd: "echo test",
+				SourceConnectionConfig: SourceConnectionConfig{
+					Browser: "Microsoft Edge",
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid ms365 with browser",
+			cfg: SourceConfig{
+				Name: "work",
+				SourceConnectionConfig: SourceConnectionConfig{
+					Type:    "ms365",
+					Browser: "Microsoft Edge",
+				},
+			},
+		},
+		{
+			name: "config_cmd with inline client_id",
+			cfg: SourceConfig{
+				Name:      "test",
+				ConfigCmd: "echo test",
+				SourceConnectionConfig: SourceConnectionConfig{
+					ClientID: "00000000-0000-0000-0000-000000000000",
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid a365 source",
+			cfg: SourceConfig{
+				Name: "work-a365",
+				SourceConnectionConfig: SourceConnectionConfig{
+					Type:        "a365",
+					ClientID:    "00000000-0000-0000-0000-000000000000",
+					TenantID:    "organizations",
+					RedirectURI: "http://localhost:8400/",
+					Browser:     "Microsoft Edge",
+				},
+			},
+		},
+		{
 			name: "valid inline with url_cmd instead of url",
 			cfg: SourceConfig{
 				Name: "test",

@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <!-- Dark matte-satin obsidian squircle background -->
+    <linearGradient id="bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E273B"/>
+      <stop offset="45%" stop-color="#141B2B"/>
+      <stop offset="100%" stop-color="#0B101B"/>
+    </linearGradient>
+
+    <!-- Subtle top specular rim stroke -->
+    <linearGradient id="rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D8E2F5" stop-opacity="0.72"/>
+      <stop offset="18%" stop-color="#8FA2C4" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#3B4966" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#222D42" stop-opacity="0.18"/>
+    </linearGradient>
+
+    <!-- Active event bar electric blue -> cyan gradient -->
+    <linearGradient id="activeBar" x1="342" y1="436" x2="758" y2="436" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2575FC"/>
+      <stop offset="55%" stop-color="#14A8FF"/>
+      <stop offset="100%" stop-color="#00E5FF"/>
+    </linearGradient>
+
+    <!-- Secondary bars subtle cool-white gradients -->
+    <linearGradient id="bar2" x1="342" y1="564" x2="656" y2="564" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCE4F2"/>
+      <stop offset="100%" stop-color="#EBF0FA"/>
+    </linearGradient>
+    <linearGradient id="bar3" x1="342" y1="686" x2="580" y2="686" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BCC6D8"/>
+      <stop offset="100%" stop-color="#CCD5E6"/>
+    </linearGradient>
+
+    <!-- Soft ambient glow behind active indicator -->
+    <radialGradient id="dotGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#18DCFF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#18DCFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- macOS squircle body (standard ~10% margin on 1024x1024 canvas) -->
+  <rect x="100" y="100" width="824" height="824" rx="188" fill="url(#bg)"/>
+  <rect x="102.5" y="102.5" width="819" height="819" rx="185.5" stroke="url(#rim)" stroke-width="5"/>
+
+  <!-- Top menu-bar strip -->
+  <rect x="264" y="256" width="496" height="54" rx="27" fill="#323F5B" fill-opacity="0.82"/>
+  <rect x="688" y="271" width="52" height="24" rx="12" fill="#18D8FF"/>
+
+  <!-- Left vertical timeline rail -->
+  <rect x="288" y="362" width="14" height="418" rx="7" fill="#5A6C8F" fill-opacity="0.85"/>
+
+  <!-- Active timeline dot -->
+  <circle cx="295" cy="436" r="40" fill="url(#dotGlow)"/>
+  <circle cx="295" cy="436" r="21" fill="#1CD8FF"/>
+
+  <!-- Schedule bars -->
+  <rect x="342" y="394" width="416" height="84" rx="22" fill="url(#activeBar)"/>
+  <rect x="342" y="524" width="314" height="78" rx="21" fill="url(#bar2)"/>
+  <rect x="342" y="648" width="238" height="74" rx="20" fill="url(#bar3)"/>
+</svg>
