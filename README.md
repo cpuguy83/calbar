@@ -38,6 +38,24 @@ make install-user
 sudo make install
 ```
 
+### macOS
+
+```bash
+# Build CalBar.app bundle (ad-hoc signed, menu-bar only)
+make bundle-macos
+
+# Install to ~/Applications/CalBar.app and enable LaunchAgent (starts on login)
+make install-macos
+
+# Or install into /Applications
+MACOS_APP_DIR=/Applications make install-macos
+
+# Uninstall app and LaunchAgent
+make uninstall-macos
+```
+
+On macOS, the default config path is `~/Library/Application Support/calbar/config.yaml` and LaunchAgent logs are written to `~/Library/Logs/calbar.log`.
+
 ### Dependencies
 
 - Go 1.25+

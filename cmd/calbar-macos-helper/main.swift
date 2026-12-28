@@ -1286,6 +1286,15 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 	private var globalClickMonitor: Any?
 	private var lastClosedAt: Date = .distantPast
 
+	// IPC handles: stdin/stdout in --helper mode, or pipes to sibling Go daemon in .app mode.
+	private var inputHandle: FileHandle = FileHandle.standardInput
+	private var outputHandle: FileHandle = FileHandle.standardOutput
+	private var backendProcess: Process?
+	private var backendStdinPipe: Pipe?
+	private var backendStdoutPipe: Pipe?
+	private var sigTermSource: DispatchSourceSignal?
+	private var sigIntSource: DispatchSourceSignal?
+
 	private lazy var hostingController: NSHostingController<CalendarPopoverView> = {
 		let controller = NSHostingController(rootView: CalendarPopoverView(model: model))
 		controller.view.wantsLayer = true
@@ -1376,7 +1385,107 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 			button.setAccessibilityLabel("CalBar")
 		}
 		setTrayState("normal")
+		if !CommandLine.arguments.contains("--helper"), Bundle.main.bundleIdentifier != nil {
+			redirectDevNullStderrToLog()
+			installSignalHandlers()
+			guard startManagedBackend() else {
+				NSApp.terminate(nil)
+				return
+			}
+		}
 		readCommands()
+	}
+
+	func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+		showPanel()
+		return true
+	}
+
+	private func redirectDevNullStderrToLog() {
+		var stderrStat = stat()
+		var devNullStat = stat()
+		guard fstat(STDERR_FILENO, &stderrStat) == 0,
+			  stat("/dev/null", &devNullStat) == 0,
+			  stderrStat.st_dev == devNullStat.st_dev,
+			  stderrStat.st_ino == devNullStat.st_ino else {
+			return
+		}
+		let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+		try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+		let logPath = logDir.appendingPathComponent("calbar.log").path
+		let fd = open(logPath, O_CREAT | O_WRONLY | O_APPEND, 0o644)
+		if fd >= 0 {
+			dup2(fd, STDERR_FILENO)
+			close(fd)
+		}
+	}
+
+	private func installSignalHandlers() {
+		signal(SIGTERM, SIG_IGN)
+		let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+		term.setEventHandler { [weak self] in
+			self?.send(HelperEvent(type: "quit"))
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+				NSApp.terminate(nil)
+			}
+		}
+		term.resume()
+		sigTermSource = term
+
+		signal(SIGINT, SIG_IGN)
+		let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+		intr.setEventHandler { [weak self] in
+			self?.send(HelperEvent(type: "quit"))
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+				NSApp.terminate(nil)
+			}
+		}
+		intr.resume()
+		sigIntSource = intr
+	}
+
+	private func startManagedBackend() -> Bool {
+		guard let exeURL = Bundle.main.executableURL else {
+			fputs("calbar: could not determine executable URL\n", stderr)
+			return false
+		}
+		let backendURL = exeURL.deletingLastPathComponent().appendingPathComponent("calbar-daemon")
+		guard FileManager.default.isExecutableFile(atPath: backendURL.path) else {
+			fputs("calbar: backend executable not found at \(backendURL.path)\n", stderr)
+			return false
+		}
+
+		let stdinPipe = Pipe()
+		let stdoutPipe = Pipe()
+
+		let proc = Process()
+		proc.executableURL = backendURL
+		proc.arguments = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-psn_") }
+		var env = ProcessInfo.processInfo.environment
+		env["CALBAR_STDIO_FRONTEND"] = "1"
+		proc.environment = env
+		proc.standardInput = stdinPipe
+		proc.standardOutput = stdoutPipe
+		proc.standardError = FileHandle.standardError
+		proc.terminationHandler = { _ in
+			DispatchQueue.main.async {
+				NSApp.terminate(nil)
+			}
+		}
+
+		do {
+			try proc.run()
+		} catch {
+			fputs("calbar: failed to start backend: \(error)\n", stderr)
+			return false
+		}
+
+		self.backendProcess = proc
+		self.backendStdinPipe = stdinPipe
+		self.backendStdoutPipe = stdoutPipe
+		self.inputHandle = stdoutPipe.fileHandleForReading
+		self.outputHandle = stdinPipe.fileHandleForWriting
+		return true
 	}
 
 	func applicationWillTerminate(_ notification: Notification) {
@@ -1385,6 +1494,14 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 		}
 		if let globalClickMonitor {
 			NSEvent.removeMonitor(globalClickMonitor)
+		}
+		sigTermSource?.cancel()
+		sigIntSource?.cancel()
+		if let pipe = backendStdinPipe {
+			try? pipe.fileHandleForWriting.close()
+		}
+		if let proc = backendProcess, proc.isRunning {
+			proc.terminate()
 		}
 	}
 
@@ -1435,17 +1552,32 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 	@objc private func quitFromMenu() { send(HelperEvent(type: "quit")) }
 
 	private func readCommands() {
+		let handle = inputHandle
 		DispatchQueue.global(qos: .userInitiated).async { [weak self] in
 			let decoder = JSONDecoder()
-			while let line = readLine() {
-				guard let data = line.data(using: .utf8) else { continue }
-				do {
-					let command = try decoder.decode(Command.self, from: data)
-					DispatchQueue.main.async { [weak self] in
-						self?.handle(command)
+			var buffer = Data()
+			let newline = UInt8(ascii: "\n")
+
+			while true {
+				let chunk = handle.availableData
+				if chunk.isEmpty {
+					break
+				}
+				buffer.append(chunk)
+				while let range = buffer.firstRange(of: Data([newline])) {
+					let lineData = Data(buffer[..<range.lowerBound])
+					buffer.removeSubrange(..<range.upperBound)
+					if lineData.isEmpty {
+						continue
 					}
-				} catch {
-					fputs("calbar-macos-helper: invalid command: \(error)\n", stderr)
+					do {
+						let command = try decoder.decode(Command.self, from: lineData)
+						DispatchQueue.main.async { [weak self] in
+							self?.handle(command)
+						}
+					} catch {
+						fputs("calbar-macos-helper: invalid command: \(error)\n", stderr)
+					}
 				}
 			}
 			DispatchQueue.main.async { NSApp.terminate(nil) }
@@ -1549,10 +1681,9 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 	private func send(_ event: HelperEvent) {
 		do {
-			let data = try encoder.encode(event)
-			if let line = String(data: data, encoding: .utf8) {
-				FileHandle.standardOutput.write((line + "\n").data(using: .utf8)!)
-			}
+			var data = try encoder.encode(event)
+			data.append(UInt8(ascii: "\n"))
+			try outputHandle.write(contentsOf: data)
 		} catch {
 			fputs("calbar-macos-helper: encode event: \(error)\n", stderr)
 		}

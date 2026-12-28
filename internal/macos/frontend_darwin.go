@@ -12,10 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
-const helperEnv = "CALBAR_MACOS_HELPER"
+const (
+	helperEnv        = "CALBAR_MACOS_HELPER"
+	stdioFrontendEnv = "CALBAR_STDIO_FRONTEND"
+)
 
 type Command struct {
 	Type         string   `json:"type"`
@@ -64,6 +68,7 @@ type Frontend struct {
 	stdin   io.WriteCloser
 	encoder *json.Encoder
 	started bool
+	stdio   bool
 
 	onActivate       func()
 	onCopyConfigPath func()
@@ -88,12 +93,30 @@ func (f *Frontend) Start() error {
 		return nil
 	}
 
+	if os.Getenv(stdioFrontendEnv) == "1" {
+		f.encoder = json.NewEncoder(os.Stdout)
+		f.started = true
+		f.stdio = true
+		go func() {
+			f.readEvents(os.Stdin)
+			f.mu.Lock()
+			onQuit := f.onQuit
+			f.started = false
+			f.encoder = nil
+			f.mu.Unlock()
+			if onQuit != nil {
+				onQuit()
+			}
+		}()
+		return nil
+	}
+
 	path, err := helperPath()
 	if err != nil {
 		return err
 	}
 
-	cmd := exec.Command(path)
+	cmd := exec.Command(path, "--helper")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("create macOS helper stdin: %w", err)
@@ -275,10 +298,14 @@ func helperPath() (string, error) {
 		return "", fmt.Errorf("find executable path: %w", err)
 	}
 	exeDir := filepath.Dir(exe)
+	exeBase := filepath.Base(exe)
 	candidates := []string{
 		filepath.Join(exeDir, "calbar-macos-helper"),
 		filepath.Join(exeDir, "..", "Helpers", "calbar-macos-helper"),
 		filepath.Join(exeDir, "..", "MacOS", "calbar-macos-helper"),
+	}
+	if !strings.EqualFold(exeBase, "CalBar") {
+		candidates = append(candidates, filepath.Join(exeDir, "CalBar"))
 	}
 	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {

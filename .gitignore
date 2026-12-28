@@ -1,6 +1,7 @@
 # Binaries
 /calbar
 /calbar-macos-helper
+/CalBar.app/
 
 # Personal config (use configs/config.example.yaml as template)
 config.yaml
