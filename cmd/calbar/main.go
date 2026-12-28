@@ -1229,6 +1229,9 @@ func (a *App) sendNotification(notifier *notify.Notifier, event calendar.Event, 
 		slog.Warn("failed to send notification", "error", err)
 		return
 	}
+	if id != 0 {
+		slog.Info("sent notification", "id", id, "summary", event.Summary, "starts_in", formatDuration(startsIn))
+	}
 
 	// Track notification ID -> meeting URL for join action
 	if meetingLink != "" && id != 0 {

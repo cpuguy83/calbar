@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import SwiftUI
+import UserNotifications
 
 struct Command: Decodable {
 	let type: String
@@ -12,6 +13,20 @@ struct Command: Decodable {
 	let loading: Bool?
 	let stale: Bool?
 	let errors: [String]?
+	let notification: NotificationPayload?
+}
+
+struct NotificationPayload: Decodable {
+	let id: UInt32
+	let summary: String
+	let body: String?
+	let actions: [NotificationActionPayload]?
+	let urgency: String?
+}
+
+struct NotificationActionPayload: Decodable {
+	let key: String
+	let label: String
 }
 
 struct CalendarEvent: Codable, Identifiable, Equatable {
@@ -43,11 +58,21 @@ struct HelperEvent: Encodable {
 	let type: String
 	let url: String?
 	let uid: String?
+	let notificationID: UInt32?
+	let actionKey: String?
 
-	init(type: String, url: String? = nil, uid: String? = nil) {
+	init(
+		type: String,
+		url: String? = nil,
+		uid: String? = nil,
+		notificationID: UInt32? = nil,
+		actionKey: String? = nil
+	) {
 		self.type = type
 		self.url = url
 		self.uid = uid
+		self.notificationID = notificationID
+		self.actionKey = actionKey
 	}
 }
 
@@ -1277,7 +1302,8 @@ private final class GlassPopoverPanel: NSPanel {
 }
 
 @MainActor
-final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+	private static let meetingCategoryID = "calbar.meeting"
 	private let panelSize = NSSize(width: 400, height: 560)
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 	private let model = CalendarModel()
@@ -1285,6 +1311,8 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 	private var keyMonitor: Any?
 	private var globalClickMonitor: Any?
 	private var lastClosedAt: Date = .distantPast
+	private var notificationCenter: UNUserNotificationCenter?
+	private var notificationsAuthorized = false
 
 	// IPC handles: stdin/stdout in --helper mode, or pipes to sibling Go daemon in .app mode.
 	private var inputHandle: FileHandle = FileHandle.standardInput
@@ -1385,6 +1413,7 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 			button.setAccessibilityLabel("CalBar")
 		}
 		setTrayState("normal")
+		setupNotifications()
 		if !CommandLine.arguments.contains("--helper"), Bundle.main.bundleIdentifier != nil {
 			redirectDevNullStderrToLog()
 			installSignalHandlers()
@@ -1486,6 +1515,158 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 		self.inputHandle = stdoutPipe.fileHandleForReading
 		self.outputHandle = stdinPipe.fileHandleForWriting
 		return true
+	}
+
+	private func setupNotifications() {
+		guard Bundle.main.bundleIdentifier != nil else {
+			return
+		}
+		let center = UNUserNotificationCenter.current()
+		center.delegate = self
+		let joinAction = UNNotificationAction(
+			identifier: "join",
+			title: "Join Meeting",
+			options: [.foreground]
+		)
+		let meetingCategory = UNNotificationCategory(
+			identifier: Self.meetingCategoryID,
+			actions: [joinAction],
+			intentIdentifiers: [],
+			options: []
+		)
+		center.setNotificationCategories([meetingCategory])
+		self.notificationCenter = center
+		center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+			DispatchQueue.main.async {
+				if let error {
+					fputs("calbar-macos-helper: notification authorization error (falling back to osascript): \(error)\n", stderr)
+					self?.notificationsAuthorized = false
+					return
+				}
+				self?.notificationsAuthorized = granted
+				if !granted {
+					fputs("calbar-macos-helper: notification permission not granted (falling back to osascript)\n", stderr)
+				}
+			}
+		}
+	}
+
+	private func sendNotification(_ payload: NotificationPayload) {
+		if let center = notificationCenter {
+			center.getNotificationSettings { [weak self] settings in
+				let status = settings.authorizationStatus
+				DispatchQueue.main.async {
+					guard let self, let center = self.notificationCenter else { return }
+					switch status {
+					case .authorized, .provisional:
+						self.notificationsAuthorized = true
+						self.deliverUserNotification(center: center, payload: payload)
+					case .notDetermined:
+						center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+							DispatchQueue.main.async {
+								guard let self, let center = self.notificationCenter else { return }
+								if error == nil && granted {
+									self.notificationsAuthorized = true
+									self.deliverUserNotification(center: center, payload: payload)
+								} else {
+									self.notificationsAuthorized = false
+									self.deliverFallbackNotification(payload)
+								}
+							}
+						}
+					default:
+						self.notificationsAuthorized = false
+						self.deliverFallbackNotification(payload)
+					}
+				}
+			}
+			return
+		}
+
+		deliverFallbackNotification(payload)
+	}
+
+	private func deliverUserNotification(center: UNUserNotificationCenter, payload: NotificationPayload) {
+		let content = UNMutableNotificationContent()
+		content.title = payload.summary
+		if let body = payload.body, !body.isEmpty {
+			content.body = body
+		}
+		content.sound = .default
+		if payload.urgency == "critical" {
+			content.interruptionLevel = .timeSensitive
+		}
+		let hasJoin = payload.actions?.contains(where: { $0.key == "join" }) == true
+		if hasJoin {
+			content.categoryIdentifier = Self.meetingCategoryID
+		}
+		content.userInfo = [
+			"notificationID": Int(payload.id),
+			"hasJoin": hasJoin,
+		]
+
+		let request = UNNotificationRequest(
+			identifier: "calbar-\(payload.id)",
+			content: content,
+			trigger: nil
+		)
+		center.add(request) { [weak self] error in
+			if let error {
+				fputs("calbar-macos-helper: deliver notification failed (falling back to osascript): \(error)\n", stderr)
+				DispatchQueue.main.async {
+					self?.deliverFallbackNotification(payload)
+				}
+			}
+		}
+	}
+
+	private func deliverFallbackNotification(_ payload: NotificationPayload) {
+		let summary = payload.summary
+		let body = payload.body ?? ""
+		DispatchQueue.global(qos: .utility).async {
+			let proc = Process()
+			proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+			proc.arguments = [
+				"-e", "on run argv",
+				"-e", "display notification (item 2 of argv) with title (item 1 of argv) sound name \"default\"",
+				"-e", "end run",
+				summary,
+				body,
+			]
+			do {
+				try proc.run()
+				proc.waitUntilExit()
+			} catch {
+				fputs("calbar-macos-helper: osascript notification failed: \(error)\n", stderr)
+			}
+		}
+	}
+
+	nonisolated func userNotificationCenter(
+		_ center: UNUserNotificationCenter,
+		willPresent notification: UNNotification
+	) async -> UNNotificationPresentationOptions {
+		[.banner, .list, .sound]
+	}
+
+	nonisolated func userNotificationCenter(
+		_ center: UNUserNotificationCenter,
+		didReceive response: UNNotificationResponse
+	) async {
+		let actionID = response.actionIdentifier
+		let userInfo = response.notification.request.content.userInfo
+		let notifID = (userInfo["notificationID"] as? Int).flatMap { UInt32(exactly: $0) }
+		let hasJoin = (userInfo["hasJoin"] as? Bool) ?? false
+
+		await MainActor.run {
+			if actionID == "join" || (actionID == UNNotificationDefaultActionIdentifier && hasJoin) {
+				if let notifID {
+					self.send(HelperEvent(type: "notification_action", notificationID: notifID, actionKey: "join"))
+				}
+			} else if actionID == UNNotificationDefaultActionIdentifier {
+				self.showPanel()
+			}
+		}
 	}
 
 	func applicationWillTerminate(_ notification: Notification) {
@@ -1614,6 +1795,10 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
 			model.updateStale(command.stale ?? false)
 		case "set_sync_errors":
 			model.updateErrors(command.errors ?? [])
+		case "send_notification":
+			if let notif = command.notification {
+				sendNotification(notif)
+			}
 		default:
 			fputs("calbar-macos-helper: unknown command \(command.type)\n", stderr)
 		}

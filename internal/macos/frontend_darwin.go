@@ -22,14 +22,28 @@ const (
 )
 
 type Command struct {
-	Type         string   `json:"type"`
-	State        string   `json:"state,omitempty"`
-	Tooltip      string   `json:"tooltip,omitempty"`
-	Events       []Event  `json:"events,omitempty"`
-	HiddenEvents []Event  `json:"hiddenEvents,omitempty"`
-	Loading      *bool    `json:"loading,omitempty"`
-	Stale        *bool    `json:"stale,omitempty"`
-	Errors       []string `json:"errors,omitempty"`
+	Type         string        `json:"type"`
+	State        string        `json:"state,omitempty"`
+	Tooltip      string        `json:"tooltip,omitempty"`
+	Events       []Event       `json:"events,omitempty"`
+	HiddenEvents []Event       `json:"hiddenEvents,omitempty"`
+	Loading      *bool         `json:"loading,omitempty"`
+	Stale        *bool         `json:"stale,omitempty"`
+	Errors       []string      `json:"errors,omitempty"`
+	Notification *Notification `json:"notification,omitempty"`
+}
+
+type Notification struct {
+	ID      uint32               `json:"id"`
+	Summary string               `json:"summary"`
+	Body    string               `json:"body,omitempty"`
+	Actions []NotificationAction `json:"actions,omitempty"`
+	Urgency string               `json:"urgency,omitempty"`
+}
+
+type NotificationAction struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
 }
 
 type Event struct {
@@ -56,10 +70,11 @@ type Event struct {
 }
 
 type EventMessage struct {
-	Type      string `json:"type"`
-	URL       string `json:"url,omitempty"`
-	UID       string `json:"uid,omitempty"`
-	ActionKey string `json:"actionKey,omitempty"`
+	Type           string `json:"type"`
+	URL            string `json:"url,omitempty"`
+	UID            string `json:"uid,omitempty"`
+	NotificationID uint32 `json:"notificationID,omitempty"`
+	ActionKey      string `json:"actionKey,omitempty"`
 }
 
 type Frontend struct {
@@ -70,13 +85,14 @@ type Frontend struct {
 	started bool
 	stdio   bool
 
-	onActivate       func()
-	onCopyConfigPath func()
-	onQuit           func()
-	onOpenURL        func(string)
-	onSync           func()
-	onHide           func(string)
-	onUnhide         func(string)
+	onActivate           func()
+	onCopyConfigPath     func()
+	onQuit               func()
+	onOpenURL            func(string)
+	onSync               func()
+	onHide               func(string)
+	onUnhide             func(string)
+	onNotificationAction func(uint32, string)
 }
 
 var shared = &Frontend{}
@@ -228,6 +244,12 @@ func (f *Frontend) OnUnhide(fn func(string)) {
 	f.mu.Unlock()
 }
 
+func (f *Frontend) OnNotificationAction(fn func(uint32, string)) {
+	f.mu.Lock()
+	f.onNotificationAction = fn
+	f.mu.Unlock()
+}
+
 func (f *Frontend) readEvents(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
@@ -252,6 +274,7 @@ func (f *Frontend) dispatch(msg EventMessage) {
 	onSync := f.onSync
 	onHide := f.onHide
 	onUnhide := f.onUnhide
+	onNotificationAction := f.onNotificationAction
 	f.mu.Unlock()
 
 	switch msg.Type {
@@ -282,6 +305,10 @@ func (f *Frontend) dispatch(msg EventMessage) {
 	case "unhide_event":
 		if onUnhide != nil {
 			onUnhide(msg.UID)
+		}
+	case "notification_action":
+		if onNotificationAction != nil {
+			onNotificationAction(msg.NotificationID, msg.ActionKey)
 		}
 	default:
 		slog.Warn("unknown macOS helper event", "type", msg.Type)

@@ -14,6 +14,20 @@ type Command struct {
 	Loading      *bool
 	Stale        *bool
 	Errors       []string
+	Notification *Notification
+}
+
+type Notification struct {
+	ID      uint32
+	Summary string
+	Body    string
+	Actions []NotificationAction
+	Urgency string
+}
+
+type NotificationAction struct {
+	Key   string
+	Label string
 }
 
 type Event struct {
@@ -73,3 +87,5 @@ func (f *Frontend) OnSync(fn func()) {}
 func (f *Frontend) OnHide(fn func(string)) {}
 
 func (f *Frontend) OnUnhide(fn func(string)) {}
+
+func (f *Frontend) OnNotificationAction(fn func(uint32, string)) {}
