@@ -95,6 +95,7 @@ type Popup struct {
 	// Stable callback references to avoid exhausting purego callback slots.
 	eventRowClickCb        stableCallback[func(gtk.GestureClick, int, float64, float64)]
 	eventRowRightClickCb   stableCallback[func(gtk.GestureClick, int, float64, float64)]
+	allDayToggleClickCb    stableCallback[func(gtk.GestureClick, int, float64, float64)]
 	hiddenIndicatorClickCb stableCallback[func(gtk.GestureClick, int, float64, float64)]
 	syncErrorClickCb       stableCallback[func(gtk.GestureClick, int, float64, float64)]
 	unhideRowClickCb       stableCallback[func(gtk.GestureClick, int, float64, float64)]
@@ -121,8 +122,9 @@ type Popup struct {
 	clickOutsidePressedCb  stableCallback[func(gtk.GestureClick, int, float64, float64)]
 	clickOutsideReleasedCb stableCallback[func(gtk.GestureClick, int, float64, float64)]
 
-	// State for click-outside detection (accessed only from GTK main thread)
+	// State for click-outside detection and all-day expansion (accessed only from GTK main thread)
 	clickOutsideContent bool
+	allDayExpanded      bool
 
 	// Widget -> data lookup for stable callbacks (accessed only from GTK main thread)
 	widgetEvents map[uintptr]*calendar.Event
@@ -216,6 +218,15 @@ func (p *Popup) getEventRowRightClickCb() *func(gtk.GestureClick, int, float64, 
 					p.onHide(event.UID)
 				}
 			}
+		}
+	})
+}
+
+func (p *Popup) getAllDayToggleClickCb() *func(gtk.GestureClick, int, float64, float64) {
+	return p.allDayToggleClickCb.get(func() func(gtk.GestureClick, int, float64, float64) {
+		return func(gesture gtk.GestureClick, nPress int, x, y float64) {
+			p.allDayExpanded = !p.allDayExpanded
+			p.updateList()
 		}
 	})
 }
@@ -1131,34 +1142,50 @@ func (p *Popup) applyCSS() {
 			border-top: 1px solid alpha(@borders, 0.3);
 		}
 
+		.all-day-toggle {
+			padding: 6px 14px;
+		}
+
+		.all-day-toggle:hover {
+			background: alpha(@accent_color, 0.06);
+		}
+
 		.all-day-header {
-			padding: 8px 16px 6px 16px;
 			font-size: 11px;
 			font-weight: 600;
-			color: alpha(@view_fg_color, 0.4);
+			color: alpha(@view_fg_color, 0.5);
 			text-transform: uppercase;
 			letter-spacing: 0.5px;
 		}
 
-		.all-day-row {
-			padding: 8px 16px;
-			border-bottom: 1px solid alpha(@borders, 0.15);
+		.all-day-preview {
+			font-size: 12px;
+			color: alpha(@view_fg_color, 0.55);
 		}
 
-		.all-day-row:last-child {
-			border-bottom: none;
+		.all-day-chevron {
+			font-size: 11px;
+			color: alpha(@view_fg_color, 0.45);
+		}
+
+		.all-day-scroll {
+			background: transparent;
+		}
+
+		.all-day-row {
+			padding: 5px 14px;
+			border-top: 1px solid alpha(@borders, 0.12);
 		}
 
 		.all-day-title {
-			font-size: 13px;
-			font-weight: 400;
-			color: alpha(@view_fg_color, 0.6);
+			font-size: 12px;
+			font-weight: 500;
+			color: alpha(@view_fg_color, 0.78);
 		}
 
 		.all-day-meta {
 			font-size: 11px;
-			color: alpha(@view_fg_color, 0.4);
-			margin-top: 2px;
+			color: alpha(@view_fg_color, 0.45);
 		}
 
 		/* Details panel */
@@ -1437,6 +1464,7 @@ func (p *Popup) Hide() {
 
 func (p *Popup) hideAll() {
 	p.window.SetVisible(false)
+	p.allDayExpanded = false
 	if p.stack != nil {
 		p.stack.SetVisibleChildName("list")
 	}
@@ -1632,7 +1660,8 @@ func (p *Popup) updateList() {
 			p.showNoTimedEventsState()
 		}
 		if len(allDayEvents) > 0 {
-			p.populateAllDayEvents(allDayEvents, now)
+			autoExpand := searchQuery != "" || len(timedEvents) == 0
+			p.populateAllDayEvents(allDayEvents, now, autoExpand)
 		}
 	}
 
@@ -1797,18 +1826,68 @@ func (p *Popup) addNoEventsRow(text string) {
 	appendOwned(p.listBox, &label.Widget, label)
 }
 
-// populateAllDayEvents adds the all-day events to the fixed bottom section.
-func (p *Popup) populateAllDayEvents(events []calendar.Event, now time.Time) {
-	// Header
-	header := gtk.NewLabel("All Day")
+// populateAllDayEvents adds the collapsible all-day bar and optional compact rows
+// to the fixed bottom section.
+func (p *Popup) populateAllDayEvents(events []calendar.Event, now time.Time, autoExpand bool) {
+	expanded := p.allDayExpanded || autoExpand
+
+	// Clickable toggle bar
+	toggleBar := gtk.NewBox(gtk.OrientationHorizontalValue, 8)
+	toggleBar.AddCssClass("all-day-toggle")
+	toggleBar.SetCursorFromName("pointer")
+	toggleClick := gtk.NewGestureClick()
+	toggleClick.SetButton(1)
+	toggleClick.ConnectReleased(p.getAllDayToggleClickCb())
+	toggleBar.AddController(&toggleClick.EventController)
+
+	header := gtk.NewLabel(fmt.Sprintf("All Day (%d)", len(events)))
 	header.AddCssClass("all-day-header")
 	header.SetXalign(0)
-	appendOwned(p.allDaySection, &header.Widget, header)
+	appendOwned(toggleBar, &header.Widget, header)
 
-	// Event rows
-	for _, event := range events {
-		row := p.createAllDayEventRow(event, now)
-		appendOwned(p.allDaySection, &row.Widget, row)
+	if !expanded {
+		titles := make([]string, 0, len(events))
+		for _, ev := range events {
+			if ev.Summary != "" {
+				titles = append(titles, ev.Summary)
+			}
+		}
+		preview := gtk.NewLabel(strings.Join(titles, ", "))
+		preview.AddCssClass("all-day-preview")
+		preview.SetXalign(0)
+		preview.SetHexpand(true)
+		preview.SetEllipsize(pango.EllipsizeEndValue)
+		appendOwned(toggleBar, &preview.Widget, preview)
+	} else {
+		spacer := gtk.NewBox(gtk.OrientationHorizontalValue, 0)
+		spacer.SetHexpand(true)
+		appendOwned(toggleBar, &spacer.Widget, spacer)
+	}
+
+	chevronText := "▸"
+	if expanded {
+		chevronText = "▾"
+	}
+	chevron := gtk.NewLabel(chevronText)
+	chevron.AddCssClass("all-day-chevron")
+	appendOwned(toggleBar, &chevron.Widget, chevron)
+
+	appendOwned(p.allDaySection, &toggleBar.Widget, toggleBar)
+
+	if expanded {
+		scrolled := gtk.NewScrolledWindow()
+		scrolled.AddCssClass("all-day-scroll")
+		scrolled.SetPolicy(gtk.PolicyNeverValue, gtk.PolicyAutomaticValue)
+		scrolled.SetPropagateNaturalHeight(true)
+		scrolled.SetMaxContentHeight(120)
+
+		listBox := gtk.NewBox(gtk.OrientationVerticalValue, 0)
+		for _, event := range events {
+			row := p.createAllDayEventRow(event, now)
+			appendOwned(listBox, &row.Widget, row)
+		}
+		setOwnedChild(scrolled, &listBox.Widget, listBox)
+		appendOwned(p.allDaySection, &scrolled.Widget, scrolled)
 	}
 
 	p.allDaySection.SetVisible(true)
@@ -1919,9 +1998,9 @@ func (p *Popup) createTimedEventRow(event calendar.Event, now time.Time) *gtk.Bo
 	return row
 }
 
-// createAllDayEventRow creates a compact row for an all-day event.
+// createAllDayEventRow creates a compact single-line row for an all-day event.
 func (p *Popup) createAllDayEventRow(event calendar.Event, now time.Time) *gtk.Box {
-	row := gtk.NewBox(gtk.OrientationVerticalValue, 0)
+	row := gtk.NewBox(gtk.OrientationHorizontalValue, 8)
 	row.AddCssClass("all-day-row")
 	row.SetCursorFromName("pointer")
 
@@ -1949,17 +2028,18 @@ func (p *Popup) createAllDayEventRow(event calendar.Event, now time.Time) *gtk.B
 	title := gtk.NewLabel(titleText)
 	title.AddCssClass("all-day-title")
 	title.SetXalign(0)
+	title.SetHexpand(true)
 	title.SetEllipsize(pango.EllipsizeEndValue)
 	if event.Stale {
 		title.AddCssClass("stale")
 	}
 	appendOwned(row, &title.Widget, title)
 
-	// Meta: date range + source
+	// Meta: date range + source (compact right-aligned)
 	var metaParts []string
 	if event.AllDay {
 		dateRange := p.formatDateRange(event, now)
-		if dateRange != "" {
+		if dateRange != "" && dateRange != "Today" {
 			metaParts = append(metaParts, dateRange)
 		}
 	} else {
@@ -1975,16 +2055,10 @@ func (p *Popup) createAllDayEventRow(event calendar.Event, now time.Time) *gtk.B
 	}
 
 	if len(metaParts) > 0 {
-		metaText := ""
-		for i, part := range metaParts {
-			if i > 0 {
-				metaText += " • "
-			}
-			metaText += part
-		}
-		meta := gtk.NewLabel(metaText)
+		meta := gtk.NewLabel(strings.Join(metaParts, " • "))
 		meta.AddCssClass("all-day-meta")
-		meta.SetXalign(0)
+		meta.SetXalign(1)
+		meta.SetEllipsize(pango.EllipsizeMiddleValue)
 		appendOwned(row, &meta.Widget, meta)
 	}
 

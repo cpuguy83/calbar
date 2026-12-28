@@ -68,6 +68,7 @@ final class CalendarModel: ObservableObject {
 	@Published var route: PopoverRoute = .list
 	@Published var hiddenEvents: [CalendarEvent] = []
 	@Published var copiedConfigPath = false
+	@Published var allDayExpanded = false
 
 	var onOpenURL: ((String) -> Void)?
 	var onSync: (() -> Void)?
@@ -141,6 +142,7 @@ final class CalendarModel: ObservableObject {
 
 	func resetNavigation() {
 		route = .list
+		allDayExpanded = false
 	}
 
 	func updateLoading(_ loading: Bool) {
@@ -484,33 +486,47 @@ private struct CalendarPopoverView: View {
 		}
 	}
 
+	private var isAllDayExpanded: Bool {
+		let searching = !model.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+		return model.allDayExpanded || searching || timedGroups.isEmpty
+	}
+
+	private var allDayPreview: String {
+		allDayEvents.map(\.summary).filter { !$0.isEmpty }.joined(separator: ", ")
+	}
+
 	private var allDaySection: some View {
 		VStack(alignment: .leading, spacing: 0) {
-			Text("ALL DAY")
-				.font(.caption2.weight(.semibold))
-				.foregroundStyle(.secondary)
-				.tracking(0.5)
-				.padding(.horizontal, 16)
-				.padding(.top, 8)
-				.padding(.bottom, 4)
+			AllDayToggleBar(
+				count: allDayEvents.count,
+				preview: allDayPreview,
+				expanded: isAllDayExpanded
+			) {
+				withAnimation(.easeInOut(duration: 0.16)) {
+					model.allDayExpanded.toggle()
+				}
+			}
 
-			ScrollView {
-				LazyVStack(alignment: .leading, spacing: 0) {
-					ForEach(Array(allDayEvents.enumerated()), id: \.element.id) { index, event in
-						AllDayRow(
-							event: event,
-							onOpenURL: { model.onOpenURL?($0) },
-							onHide: { model.onHide?(event.uid) },
-							onShowDetails: { model.showDetails(event) }
-						)
-						if index < allDayEvents.count - 1 {
-							Hairline().padding(.horizontal, 16)
+			if isAllDayExpanded {
+				ScrollView {
+					LazyVStack(alignment: .leading, spacing: 0) {
+						ForEach(Array(allDayEvents.enumerated()), id: \.element.id) { index, event in
+							AllDayRow(
+								event: event,
+								onOpenURL: { model.onOpenURL?($0) },
+								onHide: { model.onHide?(event.uid) },
+								onShowDetails: { model.showDetails(event) }
+							)
+							if index < allDayEvents.count - 1 {
+								Hairline().padding(.horizontal, 16)
+							}
 						}
 					}
+					.padding(.bottom, 4)
 				}
-				.padding(.bottom, 6)
+				.frame(height: min(CGFloat(allDayEvents.count) * 29 + 4, 118))
+				.transition(.opacity)
 			}
-			.frame(maxHeight: min(CGFloat(allDayEvents.count) * 44 + 8, 140))
 		}
 		.background(Color.primary.opacity(0.03))
 	}
@@ -681,6 +697,57 @@ private struct EventRow: View {
 	}
 }
 
+private struct AllDayToggleBar: View {
+	let count: Int
+	let preview: String
+	let expanded: Bool
+	let onToggle: () -> Void
+
+	@State private var isHovered = false
+
+	var body: some View {
+		Button(action: onToggle) {
+			HStack(spacing: 6) {
+				Image(systemName: "sun.max")
+					.font(.caption2.weight(.semibold))
+					.foregroundStyle(.secondary)
+				Text("ALL DAY")
+					.font(.caption2.weight(.semibold))
+					.foregroundStyle(.secondary)
+					.tracking(0.5)
+				Text("\(count)")
+					.font(.caption2.monospacedDigit().weight(.semibold))
+					.foregroundStyle(.secondary)
+					.padding(.horizontal, 5)
+					.padding(.vertical, 1)
+					.background(Capsule().fill(Color.primary.opacity(0.08)))
+				if !expanded && !preview.isEmpty {
+					Text(preview)
+						.font(.caption)
+						.foregroundStyle(.secondary)
+						.lineLimit(1)
+						.truncationMode(.tail)
+				}
+				Spacer(minLength: 6)
+				Image(systemName: expanded ? "chevron.down" : "chevron.right")
+					.font(.system(size: 10, weight: .semibold))
+					.foregroundStyle(.tertiary)
+			}
+			.padding(.horizontal, 14)
+			.padding(.vertical, 7)
+			.background(Color.primary.opacity(isHovered ? 0.05 : 0))
+			.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.onHover { hovering in
+			withAnimation(.easeOut(duration: 0.12)) {
+				isHovered = hovering
+			}
+		}
+		.accessibilityLabel(Text(expanded ? "Collapse \(count) all-day events" : "Expand \(count) all-day events"))
+	}
+}
+
 private struct AllDayRow: View {
 	let event: CalendarEvent
 	let onOpenURL: (String) -> Void
@@ -692,26 +759,22 @@ private struct AllDayRow: View {
 	var body: some View {
 		HStack(alignment: .center, spacing: 8) {
 			Button(action: onShowDetails) {
-				HStack(spacing: 10) {
-					Image(systemName: "sun.max")
-						.font(.caption)
-						.foregroundStyle(.secondary)
-						.frame(width: 14)
-
-					VStack(alignment: .leading, spacing: 1) {
-						Text(event.summary)
-							.font(.callout.weight(.medium))
-							.foregroundStyle(event.stale == true ? Color.red : Color.primary)
+				HStack(alignment: .firstTextBaseline, spacing: 8) {
+					Text(event.summary)
+						.font(.caption.weight(.medium))
+						.foregroundStyle(event.stale == true ? Color.red : Color.primary)
+						.lineLimit(1)
+						.truncationMode(.tail)
+					Spacer(minLength: 4)
+					if let metadata = allDayMetadata, !metadata.isEmpty {
+						Text(metadata)
+							.font(.caption2)
+							.foregroundStyle(.tertiary)
 							.lineLimit(1)
-						if let metadata = allDayMetadata, !metadata.isEmpty {
-							Text(metadata)
-								.font(.caption2)
-								.foregroundStyle(.secondary)
-								.lineLimit(1)
-						}
+							.truncationMode(.middle)
 					}
-					.frame(maxWidth: .infinity, alignment: .leading)
 				}
+				.frame(maxWidth: .infinity, alignment: .leading)
 			}
 			.buttonStyle(.plain)
 
@@ -721,14 +784,14 @@ private struct AllDayRow: View {
 				}
 			} else if isHovered {
 				Image(systemName: "chevron.right")
-					.font(.caption2.weight(.semibold))
+					.font(.system(size: 9, weight: .semibold))
 					.foregroundStyle(.tertiary)
 			}
 		}
 		.padding(.horizontal, 10)
-		.padding(.vertical, 7)
+		.padding(.vertical, 5)
 		.background(
-			RoundedRectangle(cornerRadius: 10, style: .continuous)
+			RoundedRectangle(cornerRadius: 8, style: .continuous)
 				.fill(Color.primary.opacity(isHovered ? 0.075 : 0))
 		)
 		.padding(.horizontal, 6)
