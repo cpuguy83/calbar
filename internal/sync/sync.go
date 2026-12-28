@@ -245,6 +245,9 @@ func createSources(cfgs []config.SourceConfig) ([]sourceWithFilter, error) {
 				Browser:     resolved.Browser,
 			})
 
+		case "macos", "eventkit":
+			src = calendar.NewMacOSSource(resolved.Name, resolved.Calendars)
+
 		default:
 			slog.Warn("unknown source type", "type", resolved.Type, "name", resolved.Name)
 			continue

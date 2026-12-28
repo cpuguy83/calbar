@@ -100,6 +100,13 @@ sources:
   #   scopes:                              # Optional override (default: ea9ffc3e-.../McpServers.Calendar.All)
   #     - "ea9ffc3e-8a23-4a7d-836d-234d7c7565c1/McpServers.Calendar.All"
 
+  # macOS Calendar (EventKit — reads calendars synced in Apple Calendar on macOS)
+  # - name: "Apple Calendar"
+  #   type: macos
+  #   calendars:                           # Optional: filter by calendar title or "Account/Calendar"
+  #     - "Home"
+  #     - "iCloud/Family"
+
 # -----------------------------------------------------------------------------
 # Event Filters
 # -----------------------------------------------------------------------------

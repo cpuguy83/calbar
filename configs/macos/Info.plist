@@ -26,6 +26,10 @@
 	<string>27.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>CalBar reads your macOS calendars to display upcoming events and reminders.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>CalBar reads your macOS calendars to display upcoming events and reminders.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

@@ -5,7 +5,9 @@ package macos
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const (
@@ -31,6 +35,24 @@ type Command struct {
 	Stale        *bool         `json:"stale,omitempty"`
 	Errors       []string      `json:"errors,omitempty"`
 	Notification *Notification `json:"notification,omitempty"`
+	RequestID    string        `json:"requestID,omitempty"`
+	Start        string        `json:"start,omitempty"`
+	End          string        `json:"end,omitempty"`
+	Calendars    []string      `json:"calendars,omitempty"`
+}
+
+type CalendarEventData struct {
+	UID          string   `json:"uid"`
+	Summary      string   `json:"summary"`
+	Description  string   `json:"description,omitempty"`
+	Location     string   `json:"location,omitempty"`
+	Start        string   `json:"start"`
+	End          string   `json:"end"`
+	AllDay       bool     `json:"allDay,omitempty"`
+	Organizer    string   `json:"organizer,omitempty"`
+	CalendarName string   `json:"calendarName,omitempty"`
+	URL          string   `json:"url,omitempty"`
+	NotifyAt     []string `json:"notifyAt,omitempty"`
 }
 
 type Notification struct {
@@ -70,11 +92,19 @@ type Event struct {
 }
 
 type EventMessage struct {
-	Type           string `json:"type"`
-	URL            string `json:"url,omitempty"`
-	UID            string `json:"uid,omitempty"`
-	NotificationID uint32 `json:"notificationID,omitempty"`
-	ActionKey      string `json:"actionKey,omitempty"`
+	Type           string              `json:"type"`
+	URL            string              `json:"url,omitempty"`
+	UID            string              `json:"uid,omitempty"`
+	NotificationID uint32              `json:"notificationID,omitempty"`
+	ActionKey      string              `json:"actionKey,omitempty"`
+	RequestID      string              `json:"requestID,omitempty"`
+	Events         []CalendarEventData `json:"events,omitempty"`
+	Error          string              `json:"error,omitempty"`
+}
+
+type calendarFetchResult struct {
+	events []CalendarEventData
+	err    error
 }
 
 type Frontend struct {
@@ -84,6 +114,8 @@ type Frontend struct {
 	encoder *json.Encoder
 	started bool
 	stdio   bool
+	reqID   atomic.Int64
+	pending map[string]chan calendarFetchResult
 
 	onActivate           func()
 	onCopyConfigPath     func()
@@ -95,7 +127,9 @@ type Frontend struct {
 	onNotificationAction func(uint32, string)
 }
 
-var shared = &Frontend{}
+var shared = &Frontend{
+	pending: make(map[string]chan calendarFetchResult),
+}
 
 func Shared() *Frontend {
 	return shared
@@ -115,6 +149,7 @@ func (f *Frontend) Start() error {
 		f.stdio = true
 		go func() {
 			f.readEvents(os.Stdin)
+			f.failPending(errors.New("macOS frontend closed"))
 			f.mu.Lock()
 			onQuit := f.onQuit
 			f.started = false
@@ -165,9 +200,62 @@ func (f *Frontend) Start() error {
 		f.stdin = nil
 		f.encoder = nil
 		f.mu.Unlock()
+		f.failPending(errors.New("macOS helper exited"))
 	}()
 
 	return nil
+}
+
+func (f *Frontend) failPending(err error) {
+	f.mu.Lock()
+	pending := f.pending
+	f.pending = make(map[string]chan calendarFetchResult)
+	f.mu.Unlock()
+
+	for _, ch := range pending {
+		select {
+		case ch <- calendarFetchResult{err: err}:
+		default:
+		}
+	}
+}
+
+// FetchCalendarEvents queries macOS EventKit calendars via the Swift helper.
+func (f *Frontend) FetchCalendarEvents(ctx context.Context, start, end time.Time, calendars []string) ([]CalendarEventData, error) {
+	reqID := fmt.Sprintf("cal-%d", f.reqID.Add(1))
+	respCh := make(chan calendarFetchResult, 1)
+
+	f.mu.Lock()
+	if f.pending == nil {
+		f.pending = make(map[string]chan calendarFetchResult)
+	}
+	f.pending[reqID] = respCh
+	f.mu.Unlock()
+
+	cleanup := func() {
+		f.mu.Lock()
+		delete(f.pending, reqID)
+		f.mu.Unlock()
+	}
+
+	if err := f.Send(Command{
+		Type:      "fetch_calendar_events",
+		RequestID: reqID,
+		Start:     start.UTC().Format(time.RFC3339),
+		End:       end.UTC().Format(time.RFC3339),
+		Calendars: calendars,
+	}); err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	select {
+	case res := <-respCh:
+		return res.events, res.err
+	case <-ctx.Done():
+		cleanup()
+		return nil, ctx.Err()
+	}
 }
 
 func (f *Frontend) Stop() error {
@@ -252,6 +340,7 @@ func (f *Frontend) OnNotificationAction(fn func(uint32, string)) {
 
 func (f *Frontend) readEvents(r io.Reader) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
 		var msg EventMessage
 		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
@@ -309,6 +398,25 @@ func (f *Frontend) dispatch(msg EventMessage) {
 	case "notification_action":
 		if onNotificationAction != nil {
 			onNotificationAction(msg.NotificationID, msg.ActionKey)
+		}
+	case "calendar_events":
+		f.mu.Lock()
+		ch, ok := f.pending[msg.RequestID]
+		if ok {
+			delete(f.pending, msg.RequestID)
+		}
+		f.mu.Unlock()
+		if ok {
+			var res calendarFetchResult
+			if msg.Error != "" {
+				res.err = errors.New(msg.Error)
+			} else {
+				res.events = msg.Events
+			}
+			select {
+			case ch <- res:
+			default:
+			}
 		}
 	default:
 		slog.Warn("unknown macOS helper event", "type", msg.Type)

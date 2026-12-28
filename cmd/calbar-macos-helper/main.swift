@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import EventKit
 import Foundation
 import SwiftUI
 import UserNotifications
@@ -14,6 +15,24 @@ struct Command: Decodable {
 	let stale: Bool?
 	let errors: [String]?
 	let notification: NotificationPayload?
+	let requestID: String?
+	let start: String?
+	let end: String?
+	let calendars: [String]?
+}
+
+struct RawCalendarEvent: Encodable {
+	let uid: String
+	let summary: String
+	let description: String?
+	let location: String?
+	let start: String
+	let end: String
+	let allDay: Bool
+	let organizer: String?
+	let calendarName: String?
+	let url: String?
+	let notifyAt: [String]?
 }
 
 struct NotificationPayload: Decodable {
@@ -60,19 +79,28 @@ struct HelperEvent: Encodable {
 	let uid: String?
 	let notificationID: UInt32?
 	let actionKey: String?
+	let requestID: String?
+	let events: [RawCalendarEvent]?
+	let error: String?
 
 	init(
 		type: String,
 		url: String? = nil,
 		uid: String? = nil,
 		notificationID: UInt32? = nil,
-		actionKey: String? = nil
+		actionKey: String? = nil,
+		requestID: String? = nil,
+		events: [RawCalendarEvent]? = nil,
+		error: String? = nil
 	) {
 		self.type = type
 		self.url = url
 		self.uid = uid
 		self.notificationID = notificationID
 		self.actionKey = actionKey
+		self.requestID = requestID
+		self.events = events
+		self.error = error
 	}
 }
 
@@ -1296,6 +1324,144 @@ private extension CalendarEvent {
 	}
 }
 
+private actor EventKitFetcher {
+	private let store = EKEventStore()
+
+	func fetchEvents(startISO: String, endISO: String, calendarFilter: [String]?) async throws -> [RawCalendarEvent] {
+		guard let startDate = parseISO8601(startISO), let endDate = parseISO8601(endISO) else {
+			throw NSError(domain: "CalBar", code: 1, userInfo: [NSLocalizedDescriptionKey: "invalid calendar date range"])
+		}
+
+		try await ensureAuthorized()
+		store.refreshSourcesIfNecessary()
+
+		let allCalendars = store.calendars(for: .event)
+		let selectedCalendars: [EKCalendar]
+		let filterNames = (calendarFilter ?? [])
+			.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+			.filter { !$0.isEmpty }
+
+		if filterNames.isEmpty {
+			selectedCalendars = allCalendars
+		} else {
+			selectedCalendars = allCalendars.filter { cal in
+				let title = cal.title.lowercased()
+				let qualified = "\(cal.source.title)/\(cal.title)".lowercased()
+				return filterNames.contains(title) || filterNames.contains(qualified)
+			}
+			if selectedCalendars.isEmpty {
+				return []
+			}
+		}
+
+		let predicate = store.predicateForEvents(withStart: startDate, end: endDate, calendars: selectedCalendars)
+		let ekEvents = store.events(matching: predicate)
+
+		let formatter = ISO8601DateFormatter()
+		formatter.formatOptions = [.withInternetDateTime]
+
+		var results: [RawCalendarEvent] = []
+		results.reserveCapacity(ekEvents.count)
+
+		for ekEvent in ekEvents {
+			if ekEvent.status == .canceled {
+				continue
+			}
+			guard let evStart = ekEvent.startDate, let evEndRaw = ekEvent.endDate else {
+				continue
+			}
+
+			var evEnd = evEndRaw
+			if ekEvent.isAllDay {
+				// EventKit uses inclusive 23:59:59 end dates for all-day events;
+				// normalize to exclusive next-day midnight to match ICS/Graph conventions.
+				let cal = Calendar.current
+				let comps = cal.dateComponents([.hour, .minute, .second], from: evEnd)
+				if (comps.hour ?? 0) != 0 || (comps.minute ?? 0) != 0 || (comps.second ?? 0) != 0 {
+					let endDayStart = cal.startOfDay(for: evEnd)
+					if let nextDay = cal.date(byAdding: .day, value: 1, to: endDayStart) {
+						evEnd = nextDay
+					}
+				}
+			}
+
+			let baseID = ekEvent.calendarItemExternalIdentifier
+				?? ekEvent.eventIdentifier
+				?? ekEvent.calendarItemIdentifier
+			let uid = "\(baseID)_\(Int(evStart.timeIntervalSince1970))"
+
+			var organizer: String?
+			if let org = ekEvent.organizer {
+				let rawURL = org.url.absoluteString
+				if rawURL.lowercased().hasPrefix("mailto:") {
+					organizer = String(rawURL.dropFirst(7))
+				} else if let name = org.name, !name.isEmpty {
+					organizer = name
+				} else if !rawURL.isEmpty {
+					organizer = rawURL
+				}
+			}
+
+			var notifyAt: [String] = []
+			if let alarms = ekEvent.alarms {
+				for alarm in alarms {
+					if let abs = alarm.absoluteDate {
+						notifyAt.append(formatter.string(from: abs))
+					} else {
+						let trigger = evStart.addingTimeInterval(alarm.relativeOffset)
+						notifyAt.append(formatter.string(from: trigger))
+					}
+				}
+			}
+
+			results.append(RawCalendarEvent(
+				uid: uid,
+				summary: ekEvent.title ?? "",
+				description: ekEvent.notes,
+				location: ekEvent.location,
+				start: formatter.string(from: evStart),
+				end: formatter.string(from: evEnd),
+				allDay: ekEvent.isAllDay,
+				organizer: organizer,
+				calendarName: ekEvent.calendar?.title,
+				url: ekEvent.url?.absoluteString,
+				notifyAt: notifyAt.isEmpty ? nil : notifyAt
+			))
+		}
+
+		return results
+	}
+
+	private func ensureAuthorized() async throws {
+		switch EKEventStore.authorizationStatus(for: .event) {
+		case .fullAccess:
+			return
+		case .notDetermined:
+			let granted = try await store.requestFullAccessToEvents()
+			if !granted {
+				throw NSError(domain: "CalBar", code: 2, userInfo: [
+					NSLocalizedDescriptionKey: "macOS Calendar access denied; enable CalBar in System Settings > Privacy & Security > Calendars",
+				])
+			}
+		default:
+			throw NSError(domain: "CalBar", code: 2, userInfo: [
+				NSLocalizedDescriptionKey: "macOS Calendar access denied; enable CalBar in System Settings > Privacy & Security > Calendars",
+			])
+		}
+	}
+
+	private func parseISO8601(_ value: String) -> Date? {
+		let withFrac = ISO8601DateFormatter()
+		withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+		if let date = withFrac.date(from: value) {
+			return date
+		}
+		let plain = ISO8601DateFormatter()
+		plain.formatOptions = [.withInternetDateTime]
+		return plain.date(from: value)
+	}
+}
+
 private final class GlassPopoverPanel: NSPanel {
 	override var canBecomeKey: Bool { true }
 	override var canBecomeMain: Bool { false }
@@ -1308,6 +1474,7 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUser
 	private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 	private let model = CalendarModel()
 	private let encoder = JSONEncoder()
+	private let eventKit = EventKitFetcher()
 	private var keyMonitor: Any?
 	private var globalClickMonitor: Any?
 	private var lastClosedAt: Date = .distantPast
@@ -1798,6 +1965,24 @@ final class HelperApp: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUser
 		case "send_notification":
 			if let notif = command.notification {
 				sendNotification(notif)
+			}
+		case "fetch_calendar_events":
+			guard let requestID = command.requestID, let start = command.start, let end = command.end else {
+				return
+			}
+			let calendars = command.calendars
+			let fetcher = eventKit
+			Task { [weak self] in
+				do {
+					let events = try await fetcher.fetchEvents(startISO: start, endISO: end, calendarFilter: calendars)
+					await MainActor.run {
+						self?.send(HelperEvent(type: "calendar_events", requestID: requestID, events: events))
+					}
+				} catch {
+					await MainActor.run {
+						self?.send(HelperEvent(type: "calendar_events", requestID: requestID, error: error.localizedDescription))
+					}
+				}
 			}
 		default:
 			fputs("calbar-macos-helper: unknown command \(command.type)\n", stderr)

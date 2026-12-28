@@ -36,14 +36,14 @@ type SyncConfig struct {
 // that executes a shell command to retrieve the value at runtime.
 // If both a field and its _cmd variant are set, the direct value takes precedence.
 type SourceConnectionConfig struct {
-	Type        string   `yaml:"type"` // "ics", "caldav", "icloud", "ms365", "a365"
+	Type        string   `yaml:"type"` // "ics", "caldav", "icloud", "ms365", "a365", "macos"
 	URL         string   `yaml:"url"`
 	URLCmd      string   `yaml:"url_cmd,omitempty"`
 	Username    string   `yaml:"username,omitempty"`
 	UsernameCmd string   `yaml:"username_cmd,omitempty"`
 	Password    string   `yaml:"password,omitempty"`
 	PasswordCmd string   `yaml:"password_cmd,omitempty"`
-	Calendars   []string `yaml:"calendars,omitempty"`    // For CalDAV/iCloud/MS365: which calendars to sync
+	Calendars   []string `yaml:"calendars,omitempty"`    // For CalDAV/iCloud/MS365/macOS: which calendars to sync
 	Browser     string   `yaml:"browser,omitempty"`      // For MS365/A365: optional browser app/command for interactive auth
 	ClientID    string   `yaml:"client_id,omitempty"`    // For MS365/A365: Entra application (client) ID
 	TenantID    string   `yaml:"tenant_id,omitempty"`    // For MS365/A365: optional Entra tenant ID

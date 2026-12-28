@@ -3,7 +3,11 @@
 // Package macos manages the native macOS helper process.
 package macos
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+	"time"
+)
 
 type Command struct {
 	Type         string
@@ -15,6 +19,24 @@ type Command struct {
 	Stale        *bool
 	Errors       []string
 	Notification *Notification
+	RequestID    string
+	Start        string
+	End          string
+	Calendars    []string
+}
+
+type CalendarEventData struct {
+	UID          string
+	Summary      string
+	Description  string
+	Location     string
+	Start        string
+	End          string
+	AllDay       bool
+	Organizer    string
+	CalendarName string
+	URL          string
+	NotifyAt     []string
 }
 
 type Notification struct {
@@ -72,6 +94,10 @@ func (f *Frontend) Stop() error {
 
 func (f *Frontend) Send(cmd Command) error {
 	return fmt.Errorf("macOS helper is not available on this platform")
+}
+
+func (f *Frontend) FetchCalendarEvents(ctx context.Context, start, end time.Time, calendars []string) ([]CalendarEventData, error) {
+	return nil, fmt.Errorf("macOS Calendar source is only supported on macOS")
 }
 
 func (f *Frontend) OnActivate(fn func()) {}

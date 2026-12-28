@@ -307,6 +307,12 @@ For Microsoft Agent 365 (`a365`) Calendar MCP integration (useful when direct Gr
 2. Add to config as a `caldav` type source
 3. Optionally specify `calendars` to sync only specific calendars by name
 
+### macOS Calendar (EventKit)
+
+On macOS, CalBar can read calendars directly from Apple Calendar via EventKit:
+1. Add a source with `type: macos` (optionally list specific calendar titles or `Account/Calendar` names under `calendars:`)
+2. Allow Calendar access when macOS prompts on first sync (or enable CalBar in **System Settings → Privacy & Security → Calendars**)
+
 ### iCloud
 
 1. Generate an [app-specific password](https://support.apple.com/en-us/102654) for your Apple ID
