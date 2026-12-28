@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package main
 
@@ -17,4 +17,8 @@ func sendControlCommand(command string) error {
 		return fmt.Errorf("unknown command %q", command)
 	}
 	return fmt.Errorf("control commands are not implemented on this platform")
+}
+
+func activateExistingInstance() bool {
+	return false
 }

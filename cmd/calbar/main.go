@@ -84,10 +84,19 @@ type cliOptions struct {
 }
 
 func parseCLI(args []string) (cliOptions, error) {
+	filtered := make([]string, 0, len(args))
+	for _, arg := range args {
+		// macOS LaunchServices may pass a process serial number flag (-psn_...).
+		if strings.HasPrefix(arg, "-psn_") {
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+
 	fs := flag.NewFlagSet("calbar", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath, verbose, help := addBaseFlags(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(filtered); err != nil {
 		return cliOptions{}, err
 	}
 
@@ -196,6 +205,10 @@ func printCommandUsage(w io.Writer, command string) {
 }
 
 func runDaemon(configPath string) error {
+	if activateExistingInstance() {
+		return nil
+	}
+
 	// Load configuration
 	var cfg *config.Config
 	var resolvedConfigPath string
@@ -241,7 +254,7 @@ func setupLogging(verbose bool) {
 	if verbose {
 		level = slog.LevelDebug
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	logger := slog.New(slog.NewTextHandler(platformLogWriter(), &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 }
 

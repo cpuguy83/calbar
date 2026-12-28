@@ -132,3 +132,7 @@ var controlMethods = []introspect.Method{
 	{Name: "Reload"},
 	{Name: "Quit"},
 }
+
+func activateExistingInstance() bool {
+	return false
+}
